@@ -61,6 +61,25 @@ func Generate(dir, comment string) (*KeyPair, error) {
 	return kp, nil
 }
 
+// Load reads a key pair previously written by Generate.
+func Load(dir string) (*KeyPair, error) {
+	privPath := filepath.Join(dir, "id_ed25519")
+	pubPath := privPath + ".pub"
+	raw, err := os.ReadFile(privPath)
+	if err != nil {
+		return nil, fmt.Errorf("read private key: %w", err)
+	}
+	signer, err := ssh.ParsePrivateKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	pub, err := os.ReadFile(pubPath)
+	if err != nil {
+		return nil, fmt.Errorf("read public key: %w", err)
+	}
+	return &KeyPair{PrivatePath: privPath, PublicPath: pubPath, AuthorizedKey: pub, Signer: signer}, nil
+}
+
 func writeNew(path string, data []byte, perm os.FileMode) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {

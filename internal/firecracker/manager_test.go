@@ -28,3 +28,18 @@ func TestNewVMID(t *testing.T) {
 		t.Fatalf("bad id %q (%v)", id, err)
 	}
 }
+
+func TestParseList(t *testing.T) {
+	out := "fc-aaaaaa 0 1 2 512 2048\nfc-bbbbbb 65 0 1 256 1024\nbogus line\n"
+	got := parseList(out, "/var/lib/fc-launcher")
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2", len(got))
+	}
+	if !got[0].Running || got[0].VM.GuestIP != "172.16.0.2" || got[0].MemMiB != 512 {
+		t.Fatalf("unexpected first entry: %+v", got[0])
+	}
+	// slot 65 -> offset 260 -> 172.16.1.4/30 -> guest .6
+	if got[1].Running || got[1].VM.GuestIP != "172.16.1.6" || got[1].VM.Tap != "fc65" {
+		t.Fatalf("unexpected second entry: %+v", got[1])
+	}
+}

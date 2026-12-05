@@ -33,3 +33,21 @@ func TestGenerate(t *testing.T) {
 		t.Fatal("expected refusal to overwrite existing keys")
 	}
 }
+
+func TestLoad(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "k")
+	kp, err := Generate(dir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.AuthorizedKey) != string(kp.AuthorizedKey) {
+		t.Fatal("authorized key mismatch after Load")
+	}
+	if _, err := Load(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected error for missing dir")
+	}
+}

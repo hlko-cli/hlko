@@ -68,6 +68,22 @@ func (m *Manager) Limits(ctx context.Context) (HostLimits, error) {
 	return HostLimits{CPUs: n[0], MemMiB: n[1], DiskMiB: n[2]}, nil
 }
 
+// List returns the microVMs that exist on the host (running or not).
+func (m *Manager) List(ctx context.Context) ([]Info, error) {
+	cmd := fmt.Sprintf(`for d in %s/vms/fc-*/; do d=${d%%/}; [ -f "$d/index" ] || continue; `+
+		`id=${d##*/}; idx=$(cat "$d/index"); pid=$(cat "$d/firecracker.pid" 2>/dev/null); `+
+		`alive=0; [ -n "$pid" ] && [ -d "/proc/$pid" ] && alive=1; `+
+		`v=$(sed -n 's/.*"vcpu_count": *\([0-9]*\).*/\1/p' "$d/config.json" 2>/dev/null); `+
+		`mem=$(sed -n 's/.*"mem_size_mib": *\([0-9]*\).*/\1/p' "$d/config.json" 2>/dev/null); `+
+		`dsk=$(( $(stat -c %%s "$d/rootfs.ext4" 2>/dev/null || echo 0) / 1048576 )); `+
+		`echo "$id $idx $alive ${v:-0} ${mem:-0} $dsk"; done`, shQuote(m.cfg.BaseDir))
+	out, err := m.remote.Run(ctx, cmd, nil)
+	if err != nil {
+		return nil, fmt.Errorf("list microVMs: %w", err)
+	}
+	return parseList(out, m.cfg.BaseDir), nil
+}
+
 // Provision creates and boots a microVM: copies and resizes the base rootfs,
 // installs authorizedKey for root, creates a tap device and /30 network, and
 // starts Firecracker. It returns once the VM process is running; the caller

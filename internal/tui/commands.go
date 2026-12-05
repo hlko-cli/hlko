@@ -32,34 +32,51 @@ func (m *Model) connectCmd(creds sshx.Credentials) tea.Cmd {
 			_ = cl.Close()
 			return connectFailedMsg{err}
 		}
-		return connectedMsg{client: cl, mgr: mgr, limits: limits}
+		var vms []*vmEntry
+		infos, err := mgr.List(ctx)
+		if err != nil {
+			log.Warn("could not list existing microVMs", "err", err)
+		}
+		for _, info := range infos {
+			vms = append(vms, entryFromInfo(info, filepath.Join(cfg.DataDir, "keys", info.VM.ID)))
+		}
+		return connectedMsg{client: cl, mgr: mgr, limits: limits, vms: vms}
 	}
 }
 
-func (m *Model) keygenCmd() tea.Cmd {
-	dir, id := m.keyDir(), m.vmID
+func (m *Model) refreshLimitsCmd() tea.Cmd {
+	ctx, mgr := m.ctx, m.mgr
+	return func() tea.Msg {
+		l, err := mgr.Limits(ctx)
+		return limitsMsg{limits: l, err: err}
+	}
+}
+
+func (m *Model) keygenCmd(e *vmEntry) tea.Cmd {
+	id, dir := e.id, m.keyDir(e.id)
 	return func() tea.Msg {
 		kp, err := keygen.Generate(dir, "fc-launcher-"+id)
 		if err != nil {
-			return stepFailedMsg{idxKeygen, err}
+			return stepFailedMsg{id, err}
 		}
-		return keysReadyMsg{kp}
+		return keysReadyMsg{id, kp}
 	}
 }
 
-func (m *Model) provisionCmd() tea.Cmd {
-	ctx, mgr, id, spec, key := m.ctx, m.mgr, m.vmID, m.spec, m.keys.AuthorizedKey
+func (m *Model) provisionCmd(e *vmEntry) tea.Cmd {
+	ctx, mgr, id, spec, key := m.ctx, m.mgr, e.id, e.spec, e.keys.AuthorizedKey
 	return func() tea.Msg {
 		vm, err := mgr.Provision(ctx, id, spec, key)
 		if err != nil {
-			return stepFailedMsg{idxProvision, err}
+			return stepFailedMsg{id, err}
 		}
-		return provisionedMsg{vm}
+		return provisionedMsg{id, vm}
 	}
 }
 
-func (m *Model) waitGuestCmd() tea.Cmd {
-	ctx, client, cfg, vm, keys := m.ctx, m.client, m.cfg, m.vm, m.keys
+// dialGuestCmd connects to the microVM through the host, retrying for up to total.
+func (m *Model) dialGuestCmd(e *vmEntry, open bool, total time.Duration) tea.Cmd {
+	ctx, client, cfg, id, vm, keys := m.ctx, m.client, m.cfg, e.id, e.vm, e.keys
 	return func() tea.Msg {
 		g := sshx.GuestConfig{
 			Addr:    net.JoinHostPort(vm.GuestIP, strconv.Itoa(cfg.GuestSSHPort)),
@@ -67,30 +84,33 @@ func (m *Model) waitGuestCmd() tea.Cmd {
 			Signer:  keys.Signer,
 			Timeout: 10 * time.Second,
 		}
-		guest, err := client.WaitForGuest(ctx, g, cfg.BootTimeout)
+		guest, err := client.WaitForGuest(ctx, g, total)
 		if err != nil {
-			return stepFailedMsg{idxConnect, err}
+			return guestFailedMsg{id, err}
 		}
-		return guestReadyMsg{guest}
+		return guestReadyMsg{id, guest, open}
 	}
 }
 
-func (m *Model) openShell() tea.Cmd {
+func (m *Model) openShell(e *vmEntry) tea.Cmd {
+	id := e.id
 	return tea.Exec(
-		&shellCmd{ctx: m.ctx, guest: m.guest, label: m.vm.ID + " (" + m.vm.GuestIP + ")"},
-		func(err error) tea.Msg { return sessionEndedMsg{err} },
+		&shellCmd{ctx: m.ctx, guest: e.guest, label: e.id + " (" + e.vm.GuestIP + ")"},
+		func(err error) tea.Msg { return sessionEndedMsg{id, err} },
 	)
 }
 
-func (m *Model) destroyCmd() tea.Cmd {
-	ctx, mgr, vm, dir := m.ctx, m.mgr, m.vm, m.keyDir()
+func (m *Model) destroyCmd(e *vmEntry) tea.Cmd {
+	ctx, mgr, id, vm, dir := m.ctx, m.mgr, e.id, e.vm, m.keyDir(e.id)
 	return func() tea.Msg {
-		if err := mgr.Destroy(ctx, vm); err != nil {
-			return destroyedMsg{err}
+		if vm != nil { // nil means nothing was ever created on the host
+			if err := mgr.Destroy(ctx, vm); err != nil {
+				return destroyedMsg{id, err}
+			}
 		}
 		_ = os.RemoveAll(dir) // the key is useless once the VM is gone
-		return destroyedMsg{nil}
+		return destroyedMsg{id, nil}
 	}
 }
 
-func (m *Model) keyDir() string { return filepath.Join(m.cfg.DataDir, "keys", m.vmID) }
+func (m *Model) keyDir(id string) string { return filepath.Join(m.cfg.DataDir, "keys", id) }

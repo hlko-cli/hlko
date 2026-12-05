@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -49,4 +51,48 @@ func parseVM(out string) (*VM, error) {
 		return nil, fmt.Errorf("unexpected provisioner output: %q", strings.TrimSpace(out))
 	}
 	return vm, nil
+}
+
+// Info is a microVM found on the host by Manager.List.
+type Info struct {
+	VM      VM
+	Running bool
+	VCPUs   int
+	MemMiB  int
+	DiskMiB int
+}
+
+// parseList parses the "id idx alive vcpus mem disk" lines printed by the
+// listing command and derives each VM's addresses from its network slot.
+func parseList(out, baseDir string) []Info {
+	var res []Info
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) != 6 || !idPattern.MatchString(f[0]) {
+			continue
+		}
+		idx, err := strconv.Atoi(f[1])
+		if err != nil || idx < 0 {
+			continue
+		}
+		vcpus, _ := strconv.Atoi(f[3])
+		mem, _ := strconv.Atoi(f[4])
+		disk, _ := strconv.Atoi(f[5])
+		off := idx * 4
+		res = append(res, Info{
+			VM: VM{
+				ID:      f[0],
+				HostIP:  fmt.Sprintf("172.16.%d.%d", off/256, off%256+1),
+				GuestIP: fmt.Sprintf("172.16.%d.%d", off/256, off%256+2),
+				Tap:     fmt.Sprintf("fc%d", idx),
+				Dir:     path.Join(baseDir, "vms", f[0]),
+			},
+			Running: f[2] == "1",
+			VCPUs:   vcpus,
+			MemMiB:  mem,
+			DiskMiB: disk,
+		})
+	}
+	return res
 }
