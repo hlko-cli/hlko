@@ -83,7 +83,11 @@ func (m *Model) dashboardView() string {
 		pad("ID", wID)+pad("STATE", wState)+pad("vCPU", wCPU)+pad("RAM", wRAM)+pad("DISK", wDisk)+"GUEST IP", inner))
 
 	// Rows, scrolled so the selection stays visible.
-	listH := max(h-12, 1)
+	dh := 5 // height of the detail pane; grows to show a failed VM's full error
+	if e := m.selected(); e != nil && e.err != "" {
+		dh = min(12, max(5, h-12))
+	}
+	listH := max(h-7-dh, 1)
 	start := 0
 	if m.sel >= listH {
 		start = m.sel - listH + 1
@@ -117,35 +121,46 @@ func (m *Model) dashboardView() string {
 	lines := []string{head, "", tableHead}
 	lines = append(lines, rows...)
 	lines = append(lines, styleHelp.Render(strings.Repeat("─", inner)))
-	lines = append(lines, m.detailLines(inner)...)
+	lines = append(lines, m.detailLines(inner, dh)...)
 	lines = append(lines, m.footer(inner))
 
 	return styleFrame.Width(w - 2).Height(h - 2).Render(strings.Join(lines, "\n"))
 }
 
-// detailLines returns exactly five lines describing the selected microVM.
-func (m *Model) detailLines(inner int) []string {
-	var out []string
+// detailLines returns exactly dh lines describing the selected microVM,
+// including its error message wrapped over as many lines as fit.
+func (m *Model) detailLines(inner, dh int) []string {
+	var top, errs, tail []string
 	if e := m.selected(); e != nil {
-		out = append(out, styleLabelFocus.Render(e.id)+styleHelp.Render(" · "+e.stateText()))
+		top = append(top, styleLabelFocus.Render(e.id)+styleHelp.Render(" · "+e.stateText()))
 		if e.busy() {
-			out = append(out, m.spinner.View()+" "+trunc(e.label, inner-2))
+			top = append(top, m.spinner.View()+" "+trunc(e.label, inner-2))
 		}
 		if e.keys != nil && e.vm != nil {
-			out = append(out, styleHelp.Render(trunc("ssh -i "+e.keys.PrivatePath+" -J "+m.creds.User+"@"+m.hostPort()+" root@"+e.vm.GuestIP, inner)))
+			top = append(top, styleHelp.Render(trunc(m.sshHint(e), inner)))
 		}
 		if e.err != "" {
-			first, _, _ := strings.Cut(e.err, "\n")
-			out = append(out, styleErr.Render(trunc(first, inner)))
+			errs = strings.Split(styleErr.Width(inner).Render(e.err), "\n")
 		}
 	}
 	if m.errMsg != "" {
-		out = append(out, styleErr.Render(trunc(m.errMsg, inner)))
+		tail = append(tail, styleErr.Render(trunc(m.errMsg, inner)))
 	}
-	for len(out) < 5 {
+	// When the error does not fit, keep its first line (what failed) and its
+	// last lines (the script's final ERROR output).
+	budget := max(dh-len(top)-len(tail), 0)
+	if len(errs) > budget {
+		if budget >= 2 {
+			errs = append([]string{errs[0]}, errs[len(errs)-(budget-1):]...)
+		} else {
+			errs = errs[:budget]
+		}
+	}
+	out := append(append(top, errs...), tail...)
+	for len(out) < dh {
 		out = append(out, "")
 	}
-	return out[:5]
+	return out[:dh]
 }
 
 func (m *Model) footer(inner int) string {
@@ -197,4 +212,15 @@ func trunc(s string, w int) string {
 		return string(r[:w])
 	}
 	return s
+}
+
+// sshHint is the plain-OpenSSH command that reaches the microVM through the
+// host with the generated key.
+func (m *Model) sshHint(e *vmEntry) string {
+	if m.creds.KeyPath == "" {
+		return fmt.Sprintf("ssh -i %s -J %s@%s root@%s", e.keys.PrivatePath, m.creds.User, m.hostPort(), e.vm.GuestIP)
+	}
+	// -J cannot pass a different identity to the jump host, so use ProxyCommand.
+	return fmt.Sprintf(`ssh -i %s -o ProxyCommand="ssh -i %s -p %d -W %%h:%%p %s@%s" root@%s`,
+		e.keys.PrivatePath, m.creds.KeyPath, m.creds.Port, m.creds.User, m.creds.Host, e.vm.GuestIP)
 }

@@ -1,0 +1,2059 @@
+diff -ruN a/cmd/fc-launcher/main.go b/cmd/fc-launcher/main.go
+--- a/cmd/fc-launcher/main.go	2026-12-07 05:46:30.068254789 +0000
++++ b/cmd/fc-launcher/main.go	2026-12-07 05:48:41.573586749 +0000
+@@ -7,6 +7,7 @@
+ 	"context"
+ 	"flag"
+ 	"fmt"
++	"log/slog"
+ 	"os"
+ 	"os/signal"
+ 	"syscall"
+@@ -14,6 +15,7 @@
+ 	tea "github.com/charmbracelet/bubbletea"
+ 
+ 	"github.com/saumyadip/fc-launcher/internal/config"
++	"github.com/saumyadip/fc-launcher/internal/installer"
+ 	"github.com/saumyadip/fc-launcher/internal/logging"
+ 	"github.com/saumyadip/fc-launcher/internal/tui"
+ )
+@@ -24,6 +26,9 @@
+ func main() { os.Exit(run()) }
+ 
+ func run() int {
++	if len(os.Args) > 1 && os.Args[1] == "install" {
++		return runInstall(os.Args[2:])
++	}
+ 	cfg, err := config.Default()
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "error:", err)
+@@ -64,4 +69,37 @@
+ 		return 1
+ 	}
+ 	return 0
++}
++
++// runInstall implements `fc-launcher install`: it installs Firecracker, the
++// guest kernel and the Ubuntu root filesystem on this machine. Needs root.
++func runInstall(args []string) int {
++	fs := flag.NewFlagSet("install", flag.ContinueOnError)
++	var o installer.Options
++	var verbose bool
++	fs.StringVar(&o.Dir, "dir", "/var/lib/fc-launcher", "state directory")
++	fs.StringVar(&o.BinDir, "bin-dir", "/usr/local/bin", "where firecracker and jailer are installed")
++	fs.StringVar(&o.FCVersion, "fc-version", "", "Firecracker release tag, e.g. v1.13.1 (default: latest)")
++	fs.StringVar(&o.KernelSeries, "kernel-series", "", "guest kernel series, e.g. 6.1 (default: newest)")
++	fs.StringVar(&o.UbuntuRelease, "ubuntu-release", "", "Ubuntu codename, e.g. noble (default: latest LTS)")
++	fs.StringVar(&o.Components, "components", "firecracker,kernel,rootfs", "comma separated subset of: firecracker,kernel,rootfs")
++	fs.BoolVar(&o.Force, "force", false, "reinstall even if already present")
++	fs.BoolVar(&verbose, "v", false, "debug logging")
++	if err := fs.Parse(args); err != nil {
++		return 2
++	}
++
++	level := slog.LevelInfo
++	if verbose {
++		level = slog.LevelDebug
++	}
++	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
++
++	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++	defer stop()
++	if err := installer.Run(ctx, o); err != nil {
++		slog.Error("install failed", "err", err)
++		return 1
++	}
++	return 0
+ }
+diff -ruN a/go.mod b/go.mod
+--- a/go.mod	2026-12-07 05:46:30.070823585 +0000
++++ b/go.mod	2026-12-07 05:47:05.076638106 +0000
+@@ -1,6 +1,6 @@
+ module github.com/saumyadip/fc-launcher
+ 
+-go 1.22
++go 1.25
+ 
+ require (
+ 	github.com/charmbracelet/bubbles v0.20.0
+diff -ruN a/internal/firecracker/manager.go b/internal/firecracker/manager.go
+--- a/internal/firecracker/manager.go	2026-12-07 05:46:30.070601114 +0000
++++ b/internal/firecracker/manager.go	2026-12-07 05:47:25.498651375 +0000
+@@ -45,27 +45,90 @@
+ 	return &Manager{remote: r, cfg: cfg, sudoPassword: sudoPassword, log: log}
+ }
+ 
+-// Limits queries the host's CPU count, available RAM and free disk space.
++// Limits queries the host's CPU count, available RAM, free disk space and the
++// smallest disk the base root filesystem fits on.
+ func (m *Manager) Limits(ctx context.Context) (HostLimits, error) {
+ 	cmd := fmt.Sprintf(
+ 		`nproc; awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo; `+
+-			`d=%s; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df -Pm "$d" | awk 'NR==2{print $4}'`,
++			`d=%[1]s; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df -Pm "$d" | awk 'NR==2{print $4}'; `+
++			`if [ -f %[1]s/rootfs.min-mib ]; then cat %[1]s/rootfs.min-mib; `+
++			`elif [ -d %[1]s/rootfs.d ]; then echo $(( $(du -sm %[1]s/rootfs.d | cut -f1) * 115 / 100 + 96 )); `+
++			`elif [ -f %[1]s/rootfs.ext4 ]; then echo $(( ($(stat -c %%s %[1]s/rootfs.ext4) + 1048575) / 1048576 )); `+
++			`else echo 0; fi`,
+ 		shQuote(m.cfg.BaseDir))
+ 	out, err := m.remote.Run(ctx, cmd, nil)
+ 	if err != nil {
+ 		return HostLimits{}, fmt.Errorf("query host resources: %w", err)
+ 	}
+ 	f := strings.Fields(out)
+-	if len(f) != 3 {
++	if len(f) != 4 {
+ 		return HostLimits{}, fmt.Errorf("unexpected resource output: %q", out)
+ 	}
+-	var n [3]int
++	var n [4]int
+ 	for i := range n {
+ 		if n[i], err = strconv.Atoi(f[i]); err != nil {
+ 			return HostLimits{}, fmt.Errorf("parse host resources %q: %w", out, err)
+ 		}
+ 	}
+-	return HostLimits{CPUs: n[0], MemMiB: n[1], DiskMiB: n[2]}, nil
++	return HostLimits{CPUs: n[0], MemMiB: n[1], DiskMiB: n[2], MinDiskMiB: n[3]}, nil
++}
++
++// Status says which of the things a microVM needs are present on the host.
++type Status struct {
++	KVM         bool // /dev/kvm
++	Firecracker bool // the firecracker binary
++	Kernel      bool // vmlinux
++	Rootfs      bool // base root filesystem (tree or legacy image)
++}
++
++// Missing lists what is absent, in plain words.
++func (s Status) Missing() []string {
++	var out []string
++	if !s.KVM {
++		out = append(out, "/dev/kvm")
++	}
++	if !s.Firecracker {
++		out = append(out, "firecracker")
++	}
++	if !s.Kernel {
++		out = append(out, "kernel")
++	}
++	if !s.Rootfs {
++		out = append(out, "root filesystem")
++	}
++	return out
++}
++
++// Status checks the host for KVM, the firecracker binary, the kernel and the base rootfs.
++func (m *Manager) Status(ctx context.Context) (Status, error) {
++	base, bin := shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin)
++	cmd := fmt.Sprintf(
++		`t() { if "$@"; then echo 1; else echo 0; fi; }; `+
++			`t [ -e /dev/kvm ]; `+
++			`if [ -x %[2]s ] || command -v %[2]s >/dev/null 2>&1; then echo 1; else echo 0; fi; `+
++			`t [ -f %[1]s/vmlinux ]; `+
++			`if [ -d %[1]s/rootfs.d ] || [ -f %[1]s/rootfs.ext4 ]; then echo 1; else echo 0; fi`, base, bin)
++	out, err := m.remote.Run(ctx, cmd, nil)
++	if err != nil {
++		return Status{}, fmt.Errorf("check host setup: %w", err)
++	}
++	f := strings.Fields(out)
++	if len(f) != 4 {
++		return Status{}, fmt.Errorf("unexpected status output: %q", out)
++	}
++	return Status{KVM: f[0] == "1", Firecracker: f[1] == "1", Kernel: f[2] == "1", Rootfs: f[3] == "1"}, nil
++}
++
++// CheckAccess verifies that privileged commands work (root, or sudo with the given password).
++func (m *Manager) CheckAccess(ctx context.Context) error {
++	cmd, stdin, err := m.elevate(ctx, "true")
++	if err != nil {
++		return err
++	}
++	if _, err := m.remote.Run(ctx, cmd, stdin); err != nil {
++		return fmt.Errorf("sudo check failed (wrong password, or this user cannot use sudo): %w", err)
++	}
++	return nil
+ }
+ 
+ // List returns the microVMs that exist on the host (running or not).
+diff -ruN a/internal/firecracker/scripts/provision.sh b/internal/firecracker/scripts/provision.sh
+--- a/internal/firecracker/scripts/provision.sh	2026-12-07 05:46:30.070366682 +0000
++++ b/internal/firecracker/scripts/provision.sh	2026-12-07 05:47:25.498856014 +0000
+@@ -37,13 +37,31 @@
+ # ---- preflight -------------------------------------------------------------
+ [ -e /dev/kvm ] || die "/dev/kvm not found (enable KVM / nested virtualization)"
+ { [ -x "$FC_BIN" ] || command -v "$FC_BIN" >/dev/null; } || die "firecracker binary not found: $FC_BIN"
+-for t in ip mount umount cp truncate e2fsck resize2fs flock stat install; do
++for t in ip mount umount truncate flock stat install; do
+   command -v "$t" >/dev/null || die "missing tool: $t"
+ done
+-[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL"
+-[ -f "$BASE_ROOTFS" ] || die "base rootfs missing: $BASE_ROOTFS"
+-base_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
+-[ "$DISK_MIB" -ge "$base_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the base rootfs (${base_mib} MiB)"
++[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: fc-launcher install)"
++
++# Base root filesystem: either a directory tree (the disk is built at exactly the
++# requested size) or, for older installs, a fixed-size image that is copied and grown.
++TREE="$BASE_DIR/rootfs.d"
++if [ -d "$TREE" ]; then
++  MODE=build
++  command -v mkfs.ext4 >/dev/null || die "missing tool: mkfs.ext4"
++  if [ -f "$BASE_DIR/rootfs.min-mib" ]; then
++    min_mib=$(cat "$BASE_DIR/rootfs.min-mib")
++  else
++    min_mib=$(( $(du -sm "$TREE" | cut -f1) * 115 / 100 + 96 ))
++  fi
++elif [ -f "$BASE_ROOTFS" ]; then
++  MODE=resize
++  for t in cp e2fsck resize2fs; do command -v "$t" >/dev/null || die "missing tool: $t"; done
++  min_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
++else
++  die "no base root filesystem: expected $TREE or $BASE_ROOTFS (run: fc-launcher install)"
++fi
++[[ $min_mib =~ ^[0-9]+$ ]] || die "invalid minimum disk size '$min_mib'"
++[ "$DISK_MIB" -ge "$min_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the minimum for this image (${min_mib} MiB)"
+ 
+ # ---- allocate an index (tap device + /30 subnet) under a lock --------------
+ mkdir -p "$BASE_DIR/vms"
+@@ -68,13 +86,20 @@
+ mkdir -p "$VM_DIR"
+ echo "$IDX" > "$VM_DIR/index"
+ 
+-# ---- disk: copy, grow, inject the public key -------------------------------
++# ---- disk: build (or copy+grow) at the requested size, then inject the key --
+ ROOTFS="$VM_DIR/rootfs.ext4"
+-log "creating ${DISK_MIB} MiB root disk"
+-cp --sparse=always "$BASE_ROOTFS" "$ROOTFS"
+-truncate -s "${DISK_MIB}M" "$ROOTFS"
+-e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || [ $? -le 1 ] || die "filesystem check failed"
+-resize2fs "$ROOTFS" >/dev/null 2>&1 || die "resize2fs failed"
++if [ "$MODE" = build ]; then
++  log "building ${DISK_MIB} MiB ext4 root disk from $TREE"
++  truncate -s "${DISK_MIB}M" "$ROOTFS"
++  mkfs.ext4 -F -q -L fc-rootfs -m 1 -i 8192 -E root_owner=0:0 -d "$TREE" "$ROOTFS" \
++    || die "mkfs.ext4 failed (is ${DISK_MIB} MiB too small for the image contents?)"
++else
++  log "creating ${DISK_MIB} MiB root disk from the base image"
++  cp --sparse=always "$BASE_ROOTFS" "$ROOTFS"
++  truncate -s "${DISK_MIB}M" "$ROOTFS"
++  e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || [ $? -le 1 ] || die "filesystem check failed"
++  resize2fs "$ROOTFS" >/dev/null 2>&1 || die "resize2fs failed"
++fi
+ 
+ log "installing SSH public key"
+ MNT=$(mktemp -d)
+diff -ruN a/internal/firecracker/spec.go b/internal/firecracker/spec.go
+--- a/internal/firecracker/spec.go	2026-12-07 05:46:30.070465982 +0000
++++ b/internal/firecracker/spec.go	2026-12-07 05:47:25.498473843 +0000
+@@ -26,6 +26,10 @@
+ 	CPUs    int
+ 	MemMiB  int // MemAvailable
+ 	DiskMiB int // free space where VM disks are created
++
++	// MinDiskMiB is the smallest disk the base root filesystem fits on (0 = unknown).
++	// Any size from here up works: each VM's disk is built at the size requested.
++	MinDiskMiB int
+ }
+ 
+ // Validate checks the spec against the host: every value must be at least the
+@@ -38,8 +42,8 @@
+ 	if s.MemMiB < MinMemMiB || s.MemMiB > l.MemMiB {
+ 		errs = append(errs, fmt.Errorf("RAM must be between %d and %d MiB", MinMemMiB, l.MemMiB))
+ 	}
+-	if s.DiskMiB < MinDiskMiB || s.DiskMiB > l.DiskMiB {
+-		errs = append(errs, fmt.Errorf("disk must be between %d and %d MiB", MinDiskMiB, l.DiskMiB))
++	if minDisk := max(MinDiskMiB, l.MinDiskMiB); s.DiskMiB < minDisk || s.DiskMiB > l.DiskMiB {
++		errs = append(errs, fmt.Errorf("disk must be between %d and %d MiB", minDisk, l.DiskMiB))
+ 	}
+ 	return errors.Join(errs...)
+ }
+diff -ruN a/internal/firecracker/spec_test.go b/internal/firecracker/spec_test.go
+--- a/internal/firecracker/spec_test.go	2026-12-07 05:46:30.070506848 +0000
++++ b/internal/firecracker/spec_test.go	2026-12-07 05:47:25.498473843 +0000
+@@ -26,3 +26,16 @@
+ 		})
+ 	}
+ }
++
++func TestSpecValidateImageMinimum(t *testing.T) {
++	limits := HostLimits{CPUs: 4, MemMiB: 2048, DiskMiB: 10000, MinDiskMiB: 1200}
++	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 1000}).Validate(limits); err == nil {
++		t.Fatal("disk below the image minimum must be rejected")
++	}
++	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 1200}).Validate(limits); err != nil {
++		t.Fatalf("disk equal to the image minimum must be accepted: %v", err)
++	}
++	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 7777}).Validate(limits); err != nil {
++		t.Fatalf("any size between min and max must be accepted: %v", err)
++	}
++}
+diff -ruN a/internal/installer/installer.go b/internal/installer/installer.go
+--- a/internal/installer/installer.go	1970-01-01 00:00:00.000000000 +0000
++++ b/internal/installer/installer.go	2026-12-07 05:46:51.020896980 +0000
+@@ -0,0 +1,1027 @@
++// Package installer installs everything fc-launcher needs on an Ubuntu host:
++//
++//	/usr/local/bin/firecracker, /usr/local/bin/jailer   (official release, checksum verified)
++//	/var/lib/fc-launcher/vmlinux                        (Firecracker CI guest kernel)
++//	/var/lib/fc-launcher/rootfs.d/                      (latest Ubuntu LTS tree, from the official cloud-image rootfs tarball)
++//	/var/lib/fc-launcher/rootfs.min-mib                 (smallest disk the tree fits on)
++//	/var/lib/fc-launcher/vms/                           (empty; populated by the launcher)
++//
++// The root filesystem is kept as a directory tree, not a fixed-size image: the
++// launcher builds each microVM's ext4 disk at exactly the size the user asks for.
++//
++// It is idempotent, takes a lock, verifies every download, and replaces files atomically.
++// Requires Go 1.25+ (uses os.Root to keep rootfs customisation inside the image tree).
++package installer
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"context"
++	"crypto/md5"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/xml"
++	"errors"
++	"fmt"
++	"hash"
++	"io"
++	"io/fs"
++	"log/slog"
++	"net/http"
++	"net/url"
++	"os"
++	"os/exec"
++	"path"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strconv"
++	"strings"
++	"syscall"
++	"time"
++)
++
++const (
++	kernelName = "vmlinux"
++	rootfsName = "rootfs.ext4" // legacy fixed-size image, removed on install
++	rootfsTreeName = "rootfs.d"
++	rootfsMinName  = "rootfs.min-mib"
++	vmsDirName = "vms"
++	manifest   = ".installed.json"
++	// Path-style URL: the bucket name contains dots, so the virtual-hosted form
++	// (spec.ccfc.min.s3.amazonaws.com) fails TLS verification.
++	ciBucket = "https://s3.amazonaws.com/spec.ccfc.min/"
++	fcRepoURL  = "https://github.com/firecracker-microvm/firecracker/releases"
++)
++
++type config struct {
++	dir           string
++	binDir        string
++	fcVersion     string
++	kernelSeries  string
++	ubuntuRelease string
++	rootfsURL     string
++	rootfsSHA256  string
++	rootfsSizeMiB int
++	components    string
++	autologin     bool
++	force         bool
++}
++
++type arch struct{ fc, ubuntu string }
++
++type component struct {
++	Version string `json:"version"`
++	URL     string `json:"url"`
++	SHA256  string `json:"sha256,omitempty"`
++}
++
++type installRecord struct {
++	InstalledAt time.Time  `json:"installed_at"`
++	Arch        string     `json:"arch"`
++	Firecracker *component `json:"firecracker,omitempty"`
++	Kernel      *component `json:"kernel,omitempty"`
++	Rootfs      *component `json:"rootfs,omitempty"`
++}
++
++// Options configures Run. Empty strings select defaults (latest versions).
++type Options struct {
++	Dir           string // state directory, default /var/lib/fc-launcher
++	BinDir        string // where firecracker and jailer go, default /usr/local/bin
++	FCVersion     string // Firecracker release tag, e.g. v1.13.1
++	KernelSeries  string // guest kernel series, e.g. 6.1
++	UbuntuRelease string // Ubuntu codename, e.g. noble
++	Components    string // comma separated subset of: firecracker,kernel,rootfs
++	Force         bool   // reinstall even if present
++}
++
++// Run installs the requested components. It must run as root and logs progress
++// through the default slog logger.
++func Run(ctx context.Context, o Options) error {
++	cfg := config{
++		dir: o.Dir, binDir: o.BinDir, fcVersion: o.FCVersion, kernelSeries: o.KernelSeries,
++		ubuntuRelease: o.UbuntuRelease, components: o.Components, autologin: true, force: o.Force,
++	}
++	if cfg.dir == "" {
++		cfg.dir = "/var/lib/fc-launcher"
++	}
++	if cfg.binDir == "" {
++		cfg.binDir = "/usr/local/bin"
++	}
++	if cfg.components == "" {
++		cfg.components = "firecracker,kernel,rootfs"
++	}
++	return run(ctx, &cfg)
++}
++
++func run(ctx context.Context, cfg *config) error {
++	if os.Geteuid() != 0 {
++		return errors.New("must run as root (try: sudo fc-launcher install)")
++	}
++	a, err := detectArch()
++	if err != nil {
++		return err
++	}
++	preflight()
++
++	want := map[string]bool{}
++	for _, c := range strings.Split(cfg.components, ",") {
++		c = strings.TrimSpace(c)
++		switch c {
++		case "firecracker", "kernel", "rootfs":
++			want[c] = true
++		case "":
++		default:
++			return fmt.Errorf("unknown component %q", c)
++		}
++	}
++	if want["rootfs"] {
++		if err := needTools("tar", "xz", "mkfs.ext4", "e2fsck"); err != nil {
++			return err
++		}
++	}
++	if cfg.rootfsURL != "" && cfg.rootfsSHA256 == "" {
++		return errors.New("-rootfs-url requires -rootfs-sha256")
++	}
++
++	// Directory layout.
++	if err := os.MkdirAll(filepath.Join(cfg.dir, vmsDirName), 0o755); err != nil {
++		return err
++	}
++	unlock, err := lockDir(cfg.dir)
++	if err != nil {
++		return err
++	}
++	defer unlock()
++
++	// Clean leftovers of a previous interrupted run (we hold the lock).
++	if stale, _ := filepath.Glob(filepath.Join(cfg.dir, ".work-*")); len(stale) > 0 {
++		for _, s := range stale {
++			_ = os.RemoveAll(s)
++		}
++	}
++	work, err := os.MkdirTemp(cfg.dir, ".work-")
++	if err != nil {
++		return err
++	}
++	defer os.RemoveAll(work)
++
++	rec := loadRecord(cfg.dir)
++	rec.Arch = a.fc
++
++	if want["firecracker"] {
++		c, err := installFirecracker(ctx, cfg, a, work)
++		if err != nil {
++			return fmt.Errorf("firecracker: %w", err)
++		}
++		rec.Firecracker = c
++	}
++	if want["kernel"] {
++		c, err := installKernel(ctx, cfg, a, work, rec.Firecracker)
++		if err != nil {
++			return fmt.Errorf("kernel: %w", err)
++		}
++		if c != nil {
++			rec.Kernel = c
++		}
++	}
++	if want["rootfs"] {
++		c, err := installRootfs(ctx, cfg, a, work)
++		if err != nil {
++			return fmt.Errorf("rootfs: %w", err)
++		}
++		if c != nil {
++			rec.Rootfs = c
++		}
++	}
++
++	rec.InstalledAt = time.Now().UTC()
++	if err := saveRecord(cfg.dir, rec); err != nil {
++		slog.Warn("could not write install record", "err", err)
++	}
++
++	fmt.Printf("\nDone.\n  %s/%s\n  %s/%s\n  %s/%s/\n  %s/firecracker, %s/jailer\n",
++		cfg.dir, kernelName, cfg.dir, rootfsTreeName, cfg.dir, vmsDirName, cfg.binDir, cfg.binDir)
++	return nil
++}
++
++// ---------------------------------------------------------------- preflight
++
++func detectArch() (arch, error) {
++	switch runtime.GOARCH {
++	case "amd64":
++		return arch{"x86_64", "amd64"}, nil
++	case "arm64":
++		return arch{"aarch64", "arm64"}, nil
++	}
++	return arch{}, fmt.Errorf("unsupported architecture %s (Firecracker supports x86_64 and aarch64)", runtime.GOARCH)
++}
++
++func preflight() {
++	if b, err := os.ReadFile("/etc/os-release"); err == nil {
++		if !strings.Contains(string(b), "ID=ubuntu") && !strings.Contains(string(b), "ID_LIKE=ubuntu") &&
++			!strings.Contains(string(b), "ID=debian") {
++			slog.Warn("this installer targets Ubuntu; continuing anyway")
++		}
++	}
++	if _, err := os.Stat("/dev/kvm"); err != nil {
++		slog.Warn("/dev/kvm not found: Firecracker needs KVM (enable virtualisation / nested virtualisation, `modprobe kvm_intel|kvm_amd`)")
++	}
++}
++
++func needTools(names ...string) error {
++	var missing []string
++	for _, n := range names {
++		if _, err := exec.LookPath(n); err != nil {
++			missing = append(missing, n)
++		}
++	}
++	if len(missing) > 0 {
++		return fmt.Errorf("missing tools: %s (install with: apt-get install -y tar xz-utils e2fsprogs)", strings.Join(missing, ", "))
++	}
++	return nil
++}
++
++func lockDir(dir string) (func(), error) {
++	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
++		f.Close()
++		return nil, errors.New("another fc-install (or the launcher) holds the lock on " + dir)
++	}
++	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
++}
++
++func loadRecord(dir string) *installRecord {
++	rec := &installRecord{}
++	if b, err := os.ReadFile(filepath.Join(dir, manifest)); err == nil {
++		_ = json.Unmarshal(b, rec)
++	}
++	return rec
++}
++
++func saveRecord(dir string, rec *installRecord) error {
++	b, err := json.MarshalIndent(rec, "", "  ")
++	if err != nil {
++		return err
++	}
++	return atomicWrite(filepath.Join(dir, manifest), append(b, '\n'), 0o644)
++}
++
++func atomicWrite(dst string, data []byte, mode os.FileMode) error {
++	tmp := dst + ".new"
++	if err := os.WriteFile(tmp, data, mode); err != nil {
++		return err
++	}
++	return os.Rename(tmp, dst)
++}
++
++// ---------------------------------------------------------------- firecracker
++
++func installFirecracker(ctx context.Context, cfg *config, a arch, work string) (*component, error) {
++	tag := cfg.fcVersion
++	if tag == "" {
++		var err error
++		if tag, err = latestFirecracker(ctx); err != nil {
++			return nil, err
++		}
++	}
++	if !strings.HasPrefix(tag, "v") {
++		tag = "v" + tag
++	}
++	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(tag) {
++		return nil, fmt.Errorf("invalid Firecracker version %q", tag)
++	}
++
++	fcBin := filepath.Join(cfg.binDir, "firecracker")
++	jailerBin := filepath.Join(cfg.binDir, "jailer")
++	base := fmt.Sprintf("%s/download/%s/firecracker-%s-%s.tgz", fcRepoURL, tag, tag, a.fc)
++	comp := &component{Version: tag, URL: base}
++
++	if !cfg.force && binaryHasVersion(fcBin, tag) && fileExists(jailerBin) {
++		slog.Info("firecracker already installed", "version", tag)
++		return comp, nil
++	}
++
++	slog.Info("installing firecracker", "version", tag, "arch", a.fc)
++	tgz := filepath.Join(work, "firecracker.tgz")
++	h := sha256.New()
++	if err := download(ctx, base, tgz, h); err != nil {
++		return nil, err
++	}
++	got := hex.EncodeToString(h.Sum(nil))
++	sums, err := fetchBytes(ctx, base+".sha256.txt", 64<<10)
++	if err != nil {
++		return nil, fmt.Errorf("fetch checksum: %w", err)
++	}
++	fields := strings.Fields(string(sums))
++	if len(fields) == 0 || !strings.EqualFold(fields[0], got) {
++		return nil, fmt.Errorf("sha256 mismatch for %s (got %s)", path.Base(base), got)
++	}
++	comp.SHA256 = got
++
++	wantFiles := map[string]string{
++		fmt.Sprintf("firecracker-%s-%s", tag, a.fc): fcBin,
++		fmt.Sprintf("jailer-%s-%s", tag, a.fc):      jailerBin,
++	}
++	if err := extractBinaries(tgz, work, wantFiles); err != nil {
++		return nil, err
++	}
++	if err := os.MkdirAll(cfg.binDir, 0o755); err != nil {
++		return nil, err
++	}
++	for name, dst := range wantFiles {
++		if err := installFile(filepath.Join(work, name), dst, 0o755); err != nil {
++			return nil, err
++		}
++	}
++	if !binaryHasVersion(fcBin, tag) {
++		return nil, fmt.Errorf("installed %s does not report version %s", fcBin, tag)
++	}
++	slog.Info("firecracker installed", "path", fcBin)
++	return comp, nil
++}
++
++func latestFirecracker(ctx context.Context) (string, error) {
++	c := *httpc
++	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	var tag string
++	err := retry(ctx, "latest firecracker", func() error {
++		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fcRepoURL+"/latest", nil)
++		req.Header.Set("User-Agent", userAgent)
++		resp, err := c.Do(req)
++		if err != nil {
++			return err
++		}
++		defer resp.Body.Close()
++		loc := resp.Header.Get("Location")
++		if resp.StatusCode < 300 || resp.StatusCode > 399 || loc == "" {
++			return &statusError{fcRepoURL + "/latest", resp.StatusCode}
++		}
++		tag = path.Base(loc)
++		return nil
++	})
++	if err != nil {
++		return "", err
++	}
++	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(tag) {
++		return "", fmt.Errorf("unexpected latest release tag %q", tag)
++	}
++	return tag, nil
++}
++
++// extractBinaries pulls only the named regular files out of the tgz (matched by base name,
++// so archive paths can never escape the work directory).
++func extractBinaries(tgz, work string, want map[string]string) error {
++	f, err := os.Open(tgz)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	zr, err := gzip.NewReader(f)
++	if err != nil {
++		return err
++	}
++	defer zr.Close()
++	tr := tar.NewReader(zr)
++	found := map[string]bool{}
++	for {
++		hdr, err := tr.Next()
++		if errors.Is(err, io.EOF) {
++			break
++		}
++		if err != nil {
++			return err
++		}
++		name := path.Base(hdr.Name)
++		if hdr.Typeflag != tar.TypeReg {
++			continue
++		}
++		if _, ok := want[name]; !ok {
++			continue
++		}
++		out, err := os.OpenFile(filepath.Join(work, name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
++		if err != nil {
++			return err
++		}
++		if _, err := io.Copy(out, tr); err != nil {
++			out.Close()
++			return err
++		}
++		if err := out.Close(); err != nil {
++			return err
++		}
++		found[name] = true
++	}
++	for name := range want {
++		if !found[name] {
++			return fmt.Errorf("%s not found in release archive", name)
++		}
++	}
++	return nil
++}
++
++func binaryHasVersion(bin, tag string) bool {
++	out, err := exec.Command(bin, "--version").Output()
++	return err == nil && strings.Contains(string(out), tag)
++}
++
++// installFile copies src next to dst and renames over it, so a running binary is never truncated.
++func installFile(src, dst string, mode os.FileMode) error {
++	in, err := os.Open(src)
++	if err != nil {
++		return err
++	}
++	defer in.Close()
++	tmp := dst + ".new"
++	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
++	if err != nil {
++		return err
++	}
++	if _, err := io.Copy(out, in); err != nil {
++		out.Close()
++		os.Remove(tmp)
++		return err
++	}
++	if err := out.Sync(); err != nil {
++		out.Close()
++		os.Remove(tmp)
++		return err
++	}
++	if err := out.Close(); err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	if err := os.Chmod(tmp, mode); err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	return os.Rename(tmp, dst)
++}
++
++// ---------------------------------------------------------------- kernel
++
++type s3List struct {
++	Contents []struct {
++		Key  string `xml:"Key"`
++		ETag string `xml:"ETag"`
++	} `xml:"Contents"`
++	Truncated bool   `xml:"IsTruncated"`
++	Next      string `xml:"NextContinuationToken"`
++}
++
++var kernelKeyRe = regexp.MustCompile(`/vmlinux-(\d+\.\d+\.\d+)$`)
++
++func installKernel(ctx context.Context, cfg *config, a arch, work string, fc *component) (*component, error) {
++	dst := filepath.Join(cfg.dir, kernelName)
++	if !cfg.force && fileExists(dst) {
++		slog.Info("kernel already present, skipping (use -force to replace)", "path", dst)
++		return nil, nil
++	}
++
++	// CI artifacts are published per Firecracker major.minor; walk back if the newest has none.
++	major, minor := 1, 10
++	if fc != nil {
++		if m := regexp.MustCompile(`^v(\d+)\.(\d+)\.`).FindStringSubmatch(fc.Version); m != nil {
++			major, _ = strconv.Atoi(m[1])
++			minor, _ = strconv.Atoi(m[2])
++		}
++	}
++	var key, etag, ver string
++	for m := minor; m >= 0 && m > minor-8; m-- {
++		prefix := fmt.Sprintf("firecracker-ci/v%d.%d/%s/vmlinux-", major, m, a.fc)
++		k, e, v, err := pickKernel(ctx, prefix, cfg.kernelSeries)
++		if err != nil {
++			return nil, err
++		}
++		if k != "" {
++			key, etag, ver = k, e, v
++			break
++		}
++	}
++	if key == "" {
++		return nil, errors.New("no guest kernel found in the Firecracker CI bucket (try -kernel-series)")
++	}
++
++	src := ciBucket + key
++	slog.Info("installing kernel", "version", ver, "url", src)
++	tmp := filepath.Join(work, kernelName)
++	sh, mh := sha256.New(), md5.New()
++	if err := download(ctx, src, tmp, sh, mh); err != nil {
++		return nil, err
++	}
++	// Single-part S3 objects have ETag == MD5.
++	if e := strings.Trim(etag, `"`); len(e) == 32 && !strings.Contains(e, "-") {
++		if got := hex.EncodeToString(mh.Sum(nil)); !strings.EqualFold(got, e) {
++			return nil, fmt.Errorf("kernel md5 mismatch: got %s want %s", got, e)
++		}
++	}
++	if err := checkELF(tmp); err != nil {
++		return nil, err
++	}
++	if err := os.Chmod(tmp, 0o644); err != nil {
++		return nil, err
++	}
++	if err := os.Rename(tmp, dst); err != nil {
++		return nil, err
++	}
++	return &component{Version: ver, URL: src, SHA256: hex.EncodeToString(sh.Sum(nil))}, nil
++}
++
++func pickKernel(ctx context.Context, prefix, series string) (key, etag, ver string, err error) {
++	token := ""
++	for {
++		q := "?list-type=2&prefix=" + url.QueryEscape(prefix)
++		if token != "" {
++			q += "&continuation-token=" + url.QueryEscape(token)
++		}
++		var res s3List
++		body, ferr := fetchBytes(ctx, ciBucket+q, 8<<20)
++		if ferr != nil {
++			return "", "", "", ferr
++		}
++		if xerr := xml.Unmarshal(body, &res); xerr != nil {
++			return "", "", "", fmt.Errorf("parse kernel listing: %w", xerr)
++		}
++		for _, c := range res.Contents {
++			m := kernelKeyRe.FindStringSubmatch(c.Key)
++			if m == nil {
++				continue
++			}
++			if series != "" && !strings.HasPrefix(m[1], series+".") {
++				continue
++			}
++			if ver == "" || cmpVersion(m[1], ver) > 0 {
++				key, etag, ver = c.Key, c.ETag, m[1]
++			}
++		}
++		if !res.Truncated || res.Next == "" {
++			return key, etag, ver, nil
++		}
++		token = res.Next
++	}
++}
++
++func checkELF(p string) error {
++	f, err := os.Open(p)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	magic := make([]byte, 4)
++	if _, err := io.ReadFull(f, magic); err != nil || !bytes.Equal(magic, []byte("\x7fELF")) {
++		return errors.New("downloaded kernel is not an ELF image")
++	}
++	return nil
++}
++
++// ---------------------------------------------------------------- rootfs (Ubuntu LTS)
++
++func installRootfs(ctx context.Context, cfg *config, a arch, work string) (*component, error) {
++	dst := filepath.Join(cfg.dir, rootfsTreeName)
++	if !cfg.force && dirExists(dst) {
++		slog.Info("rootfs already present, skipping (use -force to replace)", "path", dst)
++		return nil, nil
++	}
++
++	var tarURL, wantSum, label string
++	if cfg.rootfsURL != "" {
++		tarURL, wantSum, label = cfg.rootfsURL, strings.ToLower(cfg.rootfsSHA256), "custom"
++	} else {
++		codename, version := cfg.ubuntuRelease, ""
++		if codename == "" {
++			var err error
++			if codename, version, err = latestLTS(ctx); err != nil {
++				return nil, err
++			}
++		}
++		label = "ubuntu-" + codename
++		if version != "" {
++			label = "ubuntu-" + version + "-" + codename
++		}
++		dir := fmt.Sprintf("https://cloud-images.ubuntu.com/%s/current", codename)
++		file := fmt.Sprintf("%s-server-cloudimg-%s-root.tar.xz", codename, a.ubuntu)
++		tarURL = dir + "/" + file
++		sums, err := fetchBytes(ctx, dir+"/SHA256SUMS", 1<<20)
++		if err != nil {
++			return nil, fmt.Errorf("fetch SHA256SUMS: %w", err)
++		}
++		for _, line := range strings.Split(string(sums), "\n") {
++			f := strings.Fields(line)
++			if len(f) == 2 && strings.TrimPrefix(f[1], "*") == file {
++				wantSum = strings.ToLower(f[0])
++			}
++		}
++		if wantSum == "" {
++			return nil, fmt.Errorf("%s not listed in SHA256SUMS", file)
++		}
++	}
++
++	slog.Info("downloading Ubuntu rootfs", "release", label, "url", tarURL)
++	archive := filepath.Join(work, "rootfs.tar")
++	h := sha256.New()
++	if err := download(ctx, tarURL, archive, h); err != nil {
++		return nil, err
++	}
++	if got := hex.EncodeToString(h.Sum(nil)); got != wantSum {
++		return nil, fmt.Errorf("rootfs sha256 mismatch: got %s want %s", got, wantSum)
++	}
++
++	tree := filepath.Join(work, "tree")
++	if err := os.Mkdir(tree, 0o755); err != nil {
++		return nil, err
++	}
++	slog.Info("extracting rootfs")
++	if err := runCmd(ctx, "tar", "-xpf", archive, "-C", tree, "--numeric-owner", "--xattrs", "--xattrs-include=*"); err != nil {
++		return nil, err
++	}
++	_ = os.Remove(archive)
++
++	if err := customizeRootfs(tree, cfg.autologin); err != nil {
++		return nil, fmt.Errorf("customise rootfs: %w", err)
++	}
++
++	used, err := treeSize(tree)
++	if err != nil {
++		return nil, err
++	}
++	// The image is built next to the extracted tree, so the disk must hold both.
++	var st syscall.Statfs_t
++	if err := syscall.Statfs(work, &st); err == nil {
++		free := int64(st.Bavail) * int64(st.Bsize)
++		if need := used + 128<<20; free < need {
++			return nil, fmt.Errorf("not enough free disk space in %s: need ~%d MiB more to build the image, have %d MiB (grow the volume or use -dir on a larger disk)",
++				cfg.dir, need>>20, free>>20)
++		}
++	}
++	// Smallest disk the tree fits on. Prove it with a trial build at that size, growing
++	// the estimate if mkfs reports it is too small, so the launcher can trust the number.
++	minMiB := int(used*115/100>>20) + 96
++	if minMiB < 512 {
++		minMiB = 512
++	}
++	trial := filepath.Join(work, "trial.ext4")
++	for attempt := 0; ; attempt++ {
++		slog.Info("verifying minimum disk size", "size_mib", minMiB)
++		err := buildImage(ctx, tree, trial, minMiB)
++		_ = os.Remove(trial)
++		if err == nil {
++			break
++		}
++		if attempt == 3 {
++			return nil, fmt.Errorf("image does not fit even at %d MiB: %w", minMiB, err)
++		}
++		minMiB += minMiB/10 + 32
++	}
++
++	// Swap the new tree in, then record the minimum size and drop the old fixed-size image.
++	old := dst + ".old"
++	_ = os.RemoveAll(old)
++	if dirExists(dst) {
++		if err := os.Rename(dst, old); err != nil {
++			return nil, err
++		}
++	}
++	if err := os.Rename(tree, dst); err != nil {
++		return nil, err
++	}
++	_ = os.RemoveAll(old)
++	if err := atomicWrite(filepath.Join(cfg.dir, rootfsMinName), []byte(strconv.Itoa(minMiB)+"\n"), 0o644); err != nil {
++		return nil, err
++	}
++	_ = os.Remove(filepath.Join(cfg.dir, rootfsName))
++	_ = syncDir(cfg.dir)
++	slog.Info("rootfs ready", "path", dst, "min_disk_mib", minMiB)
++	return &component{Version: label, URL: tarURL, SHA256: wantSum}, nil
++}
++
++// latestLTS reads Canonical's meta-release-lts and returns the newest supported LTS.
++func latestLTS(ctx context.Context) (codename, version string, err error) {
++	b, err := fetchBytes(ctx, "https://changelogs.ubuntu.com/meta-release-lts", 8<<20)
++	if err != nil {
++		return "", "", fmt.Errorf("resolve latest LTS: %w", err)
++	}
++	verRe := regexp.MustCompile(`^\d+\.\d+`)
++	for _, block := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n\n") {
++		f := map[string]string{}
++		for _, line := range strings.Split(block, "\n") {
++			if k, v, ok := strings.Cut(line, ": "); ok {
++				f[strings.TrimSpace(k)] = strings.TrimSpace(v)
++			}
++		}
++		v := verRe.FindString(f["Version"])
++		if f["Supported"] != "1" || f["Dist"] == "" || v == "" {
++			continue
++		}
++		if version == "" || cmpVersion(v, version) > 0 {
++			codename, version = f["Dist"], v
++		}
++	}
++	if codename == "" {
++		return "", "", errors.New("could not determine latest Ubuntu LTS (use -ubuntu-release)")
++	}
++	slog.Info("latest Ubuntu LTS", "version", version, "codename", codename)
++	return codename, version, nil
++}
++
++const firstbootUnit = `[Unit]
++Description=Generate SSH host keys on first boot
++Before=ssh.service ssh.socket
++ConditionFileNotEmpty=!/etc/ssh/ssh_host_ed25519_key
++
++[Service]
++Type=oneshot
++ExecStart=/usr/bin/ssh-keygen -A
++
++[Install]
++WantedBy=multi-user.target
++`
++
++// customizeRootfs adapts the cloud image for Firecracker. Everything goes through os.Root so
++// a hostile symlink inside the tree can never redirect a write to the host.
++func customizeRootfs(tree string, autologin bool) error {
++	r, err := os.OpenRoot(tree)
++	if err != nil {
++		return err
++	}
++	defer r.Close()
++
++	write := func(p, content string) error {
++		if err := r.MkdirAll(path.Dir(p), 0o755); err != nil {
++			return err
++		}
++		return r.WriteFile(p, []byte(content), 0o644)
++	}
++	link := func(target, p string) error {
++		if err := r.MkdirAll(path.Dir(p), 0o755); err != nil {
++			return err
++		}
++		_ = r.Remove(p)
++		return r.Symlink(target, p)
++	}
++
++	steps := []error{
++		write("etc/fstab", "/dev/vda\t/\text4\tdefaults,noatime\t0 1\n"),
++		write("etc/hostname", "fc-vm\n"),
++		write("etc/machine-id", ""), // regenerated on first boot -> unique per VM
++		write("etc/cloud/cloud-init.disabled", ""),
++		write("etc/systemd/resolved.conf.d/fc.conf", "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=9.9.9.9\n"),
++		write("etc/systemd/system/fc-firstboot.service", firstbootUnit),
++		link("/etc/systemd/system/fc-firstboot.service", "etc/systemd/system/multi-user.target.wants/fc-firstboot.service"),
++	}
++	if autologin {
++		steps = append(steps, write("etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf",
++			"[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %I $TERM\n"))
++	}
++	for _, e := range steps {
++		if e != nil {
++			return e
++		}
++	}
++
++	// Firecracker boots an external kernel, so drop the image's own kernel, initrd, modules and
++	// firmware (hundreds of MiB) and the apt list caches.
++	for _, p := range []string{"usr/lib/modules", "usr/lib/firmware"} {
++		if err := r.RemoveAll(p); err != nil {
++			return err
++		}
++		if err := r.MkdirAll(p, 0o755); err != nil {
++			return err
++		}
++	}
++	for _, pat := range []string{"boot/*", "var/lib/apt/lists/*_*"} {
++		matches, _ := fs.Glob(r.FS(), pat)
++		for _, m := range matches {
++			if err := r.RemoveAll(m); err != nil {
++				return err
++			}
++		}
++	}
++
++	// Never ship host keys inside a base image.
++	keys, _ := fs.Glob(r.FS(), "etc/ssh/ssh_host_*")
++	for _, k := range keys {
++		_ = r.Remove(k)
++	}
++	return nil
++}
++
++func treeSize(root string) (int64, error) {
++	var total int64
++	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		total += 4096 // inode / directory block overhead
++		if d.Type().IsRegular() {
++			if info, err := d.Info(); err == nil {
++				total += info.Size()
++			}
++		}
++		return nil
++	})
++	return total, err
++}
++
++// ---------------------------------------------------------------- http helpers
++
++const userAgent = "fc-install/1.0"
++
++var httpc = func() *http.Client {
++	t := http.DefaultTransport.(*http.Transport).Clone()
++	t.ResponseHeaderTimeout = 30 * time.Second
++	return &http.Client{Transport: t}
++}()
++
++type statusError struct {
++	url  string
++	code int
++}
++
++func (e *statusError) Error() string { return fmt.Sprintf("GET %s: HTTP %d", e.url, e.code) }
++
++func retry(ctx context.Context, what string, fn func() error) error {
++	var err error
++	for attempt := 1; attempt <= 4; attempt++ {
++		if err = fn(); err == nil {
++			return nil
++		}
++		var se *statusError
++		if ctx.Err() != nil || (errors.As(err, &se) && se.code >= 400 && se.code < 500 && se.code != 429) {
++			return err
++		}
++		slog.Warn("retrying", "what", what, "attempt", attempt, "err", err)
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(time.Duration(attempt) * 2 * time.Second):
++		}
++	}
++	return err
++}
++
++func doGet(ctx context.Context, u string) (*http.Response, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("User-Agent", userAgent)
++	resp, err := httpc.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		resp.Body.Close()
++		return nil, &statusError{u, resp.StatusCode}
++	}
++	return resp, nil
++}
++
++func fetchBytes(ctx context.Context, u string, limit int64) ([]byte, error) {
++	var out []byte
++	err := retry(ctx, u, func() error {
++		resp, err := doGet(ctx, u)
++		if err != nil {
++			return err
++		}
++		defer resp.Body.Close()
++		out, err = io.ReadAll(io.LimitReader(resp.Body, limit))
++		return err
++	})
++	return out, err
++}
++
++// download streams u to dest (mode 0600), feeding every hash; hashes are reset on each attempt.
++func download(ctx context.Context, u, dest string, hs ...hash.Hash) error {
++	return retry(ctx, u, func() error {
++		for _, h := range hs {
++			h.Reset()
++		}
++		resp, err := doGet(ctx, u)
++		if err != nil {
++			return err
++		}
++		defer resp.Body.Close()
++		f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
++		if err != nil {
++			return err
++		}
++		ws := []io.Writer{f, &progress{name: path.Base(u), total: resp.ContentLength}}
++		for _, h := range hs {
++			ws = append(ws, h)
++		}
++		n, err := io.Copy(io.MultiWriter(ws...), resp.Body)
++		if err == nil && resp.ContentLength > 0 && n != resp.ContentLength {
++			err = io.ErrUnexpectedEOF
++		}
++		if err == nil {
++			err = f.Sync()
++		}
++		if cerr := f.Close(); err == nil {
++			err = cerr
++		}
++		return err
++	})
++}
++
++type progress struct {
++	name  string
++	total int64
++	n     int64
++	next  int64
++}
++
++func (p *progress) Write(b []byte) (int, error) {
++	p.n += int64(len(b))
++	step := int64(32 << 20)
++	if p.total > 0 {
++		step = p.total / 10
++	}
++	if step > 0 && p.n >= p.next {
++		if p.total > 0 {
++			slog.Info("downloading", "file", p.name, "progress", fmt.Sprintf("%d%%", p.n*100/p.total))
++		} else {
++			slog.Info("downloading", "file", p.name, "mib", p.n>>20)
++		}
++		p.next = p.n + step
++	}
++	return len(b), nil
++}
++
++// ---------------------------------------------------------------- misc
++
++func runCmd(ctx context.Context, name string, args ...string) error {
++	cmd := exec.CommandContext(ctx, name, args...)
++	var out bytes.Buffer
++	cmd.Stdout, cmd.Stderr = &out, &out
++	if err := cmd.Run(); err != nil {
++		return fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
++	}
++	return nil
++}
++
++// buildImage creates a sparse ext4 image of sizeMiB populated from tree and checks it.
++func buildImage(ctx context.Context, tree, img string, sizeMiB int) error {
++	f, err := os.OpenFile(img, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
++	if err != nil {
++		return err
++	}
++	if err := f.Truncate(int64(sizeMiB) << 20); err != nil { // sparse
++		f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := runCmd(ctx, "mkfs.ext4", "-F", "-q", "-L", "fc-rootfs", "-m", "1", "-i", "8192",
++		"-E", "root_owner=0:0", "-d", tree, img); err != nil {
++		return err
++	}
++	if err := runCmd(ctx, "e2fsck", "-f", "-n", img); err != nil {
++		return fmt.Errorf("filesystem check failed: %w", err)
++	}
++	return nil
++}
++
++func dirExists(p string) bool {
++	st, err := os.Stat(p)
++	return err == nil && st.IsDir()
++}
++
++func fileExists(p string) bool {
++	st, err := os.Stat(p)
++	return err == nil && st.Mode().IsRegular()
++}
++
++func syncDir(p string) error {
++	d, err := os.Open(p)
++	if err != nil {
++		return err
++	}
++	defer d.Close()
++	return d.Sync()
++}
++
++func cmpVersion(a, b string) int {
++	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
++	for i := 0; i < len(pa) || i < len(pb); i++ {
++		var x, y int
++		if i < len(pa) {
++			x, _ = strconv.Atoi(pa[i])
++		}
++		if i < len(pb) {
++			y, _ = strconv.Atoi(pb[i])
++		}
++		if x != y {
++			if x > y {
++				return 1
++			}
++			return -1
++		}
++	}
++	return 0
++}
+diff -ruN a/internal/localhost/host.go b/internal/localhost/host.go
+--- a/internal/localhost/host.go	1970-01-01 00:00:00.000000000 +0000
++++ b/internal/localhost/host.go	2026-12-07 05:47:05.057790978 +0000
+@@ -0,0 +1,62 @@
++//go:build unix
++
++// Package localhost runs the provisioning commands on this machine instead of
++// over SSH, so microVMs can be launched locally. It satisfies the same
++// interface as sshx.Client.
++package localhost
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"os"
++	"os/exec"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/saumyadip/fc-launcher/internal/sshx"
++)
++
++// Host is the local machine.
++type Host struct{}
++
++// New returns the local host.
++func New() *Host { return &Host{} }
++
++// Run executes cmd with sh -c. The command gets its own session so that a
++// microVM it starts keeps running when the launcher exits or its terminal closes.
++func (h *Host) Run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
++	c := exec.CommandContext(ctx, "sh", "-c", cmd)
++	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
++	var stdout, stderr bytes.Buffer
++	c.Stdout, c.Stderr = &stdout, &stderr
++	if stdin != nil {
++		c.Stdin = stdin
++	}
++	if err := c.Run(); err != nil {
++		return stdout.String(), &sshx.CommandError{
++			Stderr: strings.TrimSpace(stderr.String()),
++			Stdout: strings.TrimSpace(stdout.String()),
++			Err:    err,
++		}
++	}
++	return stdout.String(), nil
++}
++
++// WriteFile writes data to path with the given mode.
++func (h *Host) WriteFile(_ context.Context, path string, data []byte, mode os.FileMode) error {
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		return err
++	}
++	return os.Chmod(path, mode)
++}
++
++// Dial connects directly; the microVM's private network is reachable from this machine.
++func (h *Host) Dial(network, addr string) (net.Conn, error) {
++	return (&net.Dialer{Timeout: 5 * time.Second}).Dial(network, addr)
++}
++
++// Close is a no-op.
++func (h *Host) Close() error { return nil }
+diff -ruN a/internal/sshx/client.go b/internal/sshx/client.go
+--- a/internal/sshx/client.go	2026-12-07 05:46:30.069163172 +0000
++++ b/internal/sshx/client.go	2026-12-07 05:47:05.076138178 +0000
+@@ -52,9 +52,9 @@
+ 		out = "…" + out[len(out)-3000:]
+ 	}
+ 	if out == "" {
+-		return fmt.Sprintf("remote command failed: %v (the command printed no output)", e.Err)
++		return fmt.Sprintf("command failed: %v (the command printed no output)", e.Err)
+ 	}
+-	return fmt.Sprintf("remote command failed: %v\n%s", e.Err, out)
++	return fmt.Sprintf("command failed: %v\n%s", e.Err, out)
+ }
+ 
+ func (e *CommandError) Unwrap() error { return e.Err }
+@@ -91,6 +91,9 @@
+ 	return &Client{conn: ssh.NewClient(sc, chans, reqs)}, nil
+ }
+ 
++// Dial opens a direct-tcpip channel through the host to addr.
++func (c *Client) Dial(network, addr string) (net.Conn, error) { return c.conn.Dial(network, addr) }
++
+ // Close closes the connection.
+ func (c *Client) Close() error { return c.conn.Close() }
+ 
+diff -ruN a/internal/sshx/jump.go b/internal/sshx/jump.go
+--- a/internal/sshx/jump.go	2026-12-07 05:46:30.069250841 +0000
++++ b/internal/sshx/jump.go	2026-12-07 05:47:05.076421423 +0000
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"time"
+ 
+ 	"golang.org/x/crypto/ssh"
+@@ -17,14 +18,18 @@
+ 	Timeout time.Duration // per-attempt handshake timeout
+ }
+ 
+-// DialGuest opens a direct-tcpip channel through the host to the microVM
+-// (the equivalent of `ssh -J host guest`) and authenticates with the key.
++// DialFunc opens a connection to addr from the host's point of view: an SSH
++// direct-tcpip channel for a remote host, a plain TCP dial for this machine.
++type DialFunc func(network, addr string) (net.Conn, error)
++
++// DialGuest opens a connection to the microVM through dial (for a remote host
++// this is the equivalent of `ssh -J host guest`) and authenticates with the key.
+ //
+ // The microVM host key is not pinned: the VM is created seconds earlier, its
+ // address is a private /30 reachable only through the already-authenticated
+ // host connection, and its key is regenerated for every VM.
+-func (c *Client) DialGuest(ctx context.Context, g GuestConfig) (*ssh.Client, error) {
+-	conn, err := c.conn.Dial("tcp", g.Addr)
++func DialGuest(ctx context.Context, dial DialFunc, g GuestConfig) (*ssh.Client, error) {
++	conn, err := dial("tcp", g.Addr)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("jump to %s: %w", g.Addr, err)
+ 	}
+@@ -64,12 +69,12 @@
+ }
+ 
+ // WaitForGuest retries DialGuest until the microVM's sshd answers or total elapses.
+-func (c *Client) WaitForGuest(ctx context.Context, g GuestConfig, total time.Duration) (*ssh.Client, error) {
++func WaitForGuest(ctx context.Context, dial DialFunc, g GuestConfig, total time.Duration) (*ssh.Client, error) {
+ 	deadline := time.NewTimer(total)
+ 	defer deadline.Stop()
+ 	var last error
+ 	for {
+-		cl, err := c.DialGuest(ctx, g)
++		cl, err := DialGuest(ctx, dial, g)
+ 		if err == nil {
+ 			return cl, nil
+ 		}
+diff -ruN a/internal/tui/commands.go b/internal/tui/commands.go
+--- a/internal/tui/commands.go	2026-12-07 05:46:30.069906593 +0000
++++ b/internal/tui/commands.go	2026-12-07 05:47:45.357366651 +0000
+@@ -1,8 +1,11 @@
+ package tui
+ 
+ import (
++	"context"
++	"log/slog"
+ 	"net"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"strconv"
+ 	"time"
+@@ -12,12 +15,14 @@
+ 	"github.com/saumyadip/fc-launcher/internal/config"
+ 	"github.com/saumyadip/fc-launcher/internal/firecracker"
+ 	"github.com/saumyadip/fc-launcher/internal/keygen"
++	"github.com/saumyadip/fc-launcher/internal/localhost"
+ 	"github.com/saumyadip/fc-launcher/internal/sshx"
+ )
+ 
+ // Each command captures what it needs up front so the goroutine never touches
+ // the Model (which belongs to the Bubble Tea event loop).
+ 
++// connectCmd logs in to a remote server over SSH and loads its state.
+ func (m *Model) connectCmd(creds sshx.Credentials) tea.Cmd {
+ 	ctx, cfg, log := m.ctx, m.cfg, m.log
+ 	return func() tea.Msg {
+@@ -27,23 +32,48 @@
+ 			return connectFailedMsg{err}
+ 		}
+ 		mgr := firecracker.NewManager(cl, cfg, creds.Password, log)
+-		limits, err := mgr.Limits(ctx)
+-		if err != nil {
+-			_ = cl.Close()
++		return bootstrap(ctx, cfg, log, cl, mgr)
++	}
++}
++
++// connectLocalCmd prepares this machine as the host. password is the sudo
++// password (empty when already root).
++func (m *Model) connectLocalCmd(password string) tea.Cmd {
++	ctx, cfg, log := m.ctx, m.cfg, m.log
++	return func() tea.Msg {
++		log.Info("using the local machine as host")
++		h := localhost.New()
++		mgr := firecracker.NewManager(h, cfg, password, log)
++		if err := mgr.CheckAccess(ctx); err != nil {
+ 			return connectFailedMsg{err}
+ 		}
+-		var vms []*vmEntry
+-		infos, err := mgr.List(ctx)
+-		if err != nil {
+-			log.Warn("could not list existing microVMs", "err", err)
+-		}
+-		for _, info := range infos {
+-			vms = append(vms, entryFromInfo(info, filepath.Join(cfg.DataDir, "keys", info.VM.ID)))
+-		}
+-		return connectedMsg{client: cl, mgr: mgr, limits: limits, vms: vms}
++		return bootstrap(ctx, cfg, log, h, mgr)
+ 	}
+ }
+ 
++// bootstrap reads limits, setup status and the microVMs that already exist.
++func bootstrap(ctx context.Context, cfg config.Config, log *slog.Logger, h hostConn, mgr *firecracker.Manager) tea.Msg {
++	limits, err := mgr.Limits(ctx)
++	if err != nil {
++		_ = h.Close()
++		return connectFailedMsg{err}
++	}
++	status, err := mgr.Status(ctx)
++	if err != nil {
++		_ = h.Close()
++		return connectFailedMsg{err}
++	}
++	var vms []*vmEntry
++	infos, err := mgr.List(ctx)
++	if err != nil {
++		log.Warn("could not list existing microVMs", "err", err)
++	}
++	for _, info := range infos {
++		vms = append(vms, entryFromInfo(info, filepath.Join(cfg.DataDir, "keys", info.VM.ID)))
++	}
++	return connectedMsg{host: h, mgr: mgr, limits: limits, status: status, vms: vms}
++}
++
+ func (m *Model) refreshLimitsCmd() tea.Cmd {
+ 	ctx, mgr := m.ctx, m.mgr
+ 	return func() tea.Msg {
+@@ -52,6 +82,36 @@
+ 	}
+ }
+ 
++func (m *Model) statusCmd() tea.Cmd {
++	ctx, mgr := m.ctx, m.mgr
++	return func() tea.Msg {
++		l, err := mgr.Limits(ctx)
++		if err != nil {
++			return statusMsg{err: err}
++		}
++		s, err := mgr.Status(ctx)
++		return statusMsg{limits: l, status: s, err: err}
++	}
++}
++
++// installCmd runs `fc-launcher install` (this same binary) as root with the
++// terminal handed over, so its progress is visible and sudo can ask for the
++// password itself. The user presses Enter to return to the launcher.
++func (m *Model) installCmd() tea.Cmd {
++	exe, err := os.Executable()
++	if err != nil {
++		return func() tea.Msg { return installDoneMsg{err} }
++	}
++	args := []string{exe, "install", "-dir", m.cfg.BaseDir, "-bin-dir", filepath.Dir(m.cfg.FirecrackerBin)}
++	if os.Geteuid() != 0 {
++		args = append([]string{"sudo"}, args...)
++	}
++	const script = `"$@"; rc=$?; printf '\nInstaller finished with status %s. Press Enter to return to the launcher... ' "$rc"; read _; exit $rc`
++	c := exec.Command("sh", append([]string{"-c", script, "sh"}, args...)...)
++	m.state = stateSession // the terminal belongs to the installer for now
++	return tea.ExecProcess(c, func(err error) tea.Msg { return installDoneMsg{err} })
++}
++
+ func (m *Model) keygenCmd(e *vmEntry) tea.Cmd {
+ 	id, dir := e.id, m.keyDir(e.id)
+ 	return func() tea.Msg {
+@@ -76,7 +136,7 @@
+ 
+ // dialGuestCmd connects to the microVM through the host, retrying for up to total.
+ func (m *Model) dialGuestCmd(e *vmEntry, open bool, total time.Duration) tea.Cmd {
+-	ctx, client, cfg, id, vm, keys := m.ctx, m.client, m.cfg, e.id, e.vm, e.keys
++	ctx, dial, cfg, id, vm, keys := m.ctx, m.host.Dial, m.cfg, e.id, e.vm, e.keys
+ 	return func() tea.Msg {
+ 		g := sshx.GuestConfig{
+ 			Addr:    net.JoinHostPort(vm.GuestIP, strconv.Itoa(cfg.GuestSSHPort)),
+@@ -84,7 +144,7 @@
+ 			Signer:  keys.Signer,
+ 			Timeout: 10 * time.Second,
+ 		}
+-		guest, err := client.WaitForGuest(ctx, g, total)
++		guest, err := sshx.WaitForGuest(ctx, dial, g, total)
+ 		if err != nil {
+ 			return guestFailedMsg{id, err}
+ 		}
+diff -ruN a/internal/tui/host.go b/internal/tui/host.go
+--- a/internal/tui/host.go	1970-01-01 00:00:00.000000000 +0000
++++ b/internal/tui/host.go	2026-12-07 05:47:45.355213631 +0000
+@@ -0,0 +1,16 @@
++package tui
++
++import (
++	"net"
++
++	"github.com/saumyadip/fc-launcher/internal/firecracker"
++)
++
++// hostConn is where microVMs run: a remote server reached over SSH
++// (*sshx.Client) or this machine (*localhost.Host).
++type hostConn interface {
++	firecracker.Remote
++	// Dial opens a connection to addr as seen from the host (the jump hop).
++	Dial(network, addr string) (net.Conn, error)
++	Close() error
++}
+diff -ruN a/internal/tui/messages.go b/internal/tui/messages.go
+--- a/internal/tui/messages.go	2026-12-07 05:46:30.069735416 +0000
++++ b/internal/tui/messages.go	2026-12-07 05:47:45.356321905 +0000
+@@ -5,13 +5,13 @@
+ 
+ 	"github.com/saumyadip/fc-launcher/internal/firecracker"
+ 	"github.com/saumyadip/fc-launcher/internal/keygen"
+-	"github.com/saumyadip/fc-launcher/internal/sshx"
+ )
+ 
+ type connectedMsg struct {
+-	client *sshx.Client
++	host   hostConn
+ 	mgr    *firecracker.Manager
+ 	limits firecracker.HostLimits
++	status firecracker.Status
+ 	vms    []*vmEntry // microVMs already present on the host
+ }
+ 
+@@ -22,6 +22,16 @@
+ 	err    error
+ }
+ 
++// statusMsg refreshes host limits and setup status (after an install).
++type statusMsg struct {
++	limits firecracker.HostLimits
++	status firecracker.Status
++	err    error
++}
++
++// installDoneMsg is sent when the local installer process exits.
++type installDoneMsg struct{ err error }
++
+ // Messages below are tagged with the VM id so several VMs can be worked on
+ // concurrently.
+ 
+diff -ruN a/internal/tui/model.go b/internal/tui/model.go
+--- a/internal/tui/model.go	2026-12-07 05:46:30.070160941 +0000
++++ b/internal/tui/model.go	2026-12-07 05:48:30.408982821 +0000
+@@ -6,6 +6,7 @@
+ 	"fmt"
+ 	"log/slog"
+ 	"os"
++	"os/user"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -22,11 +23,13 @@
+ type state int
+ 
+ const (
+-	stateLogin state = iota
++	stateMode       state = iota // choose: remote server or this machine
++	stateLogin                   // remote: username, address, password / .pem
++	stateLocalLogin              // local: sudo password
+ 	stateConnecting
+ 	stateDashboard
+ 	stateNewVM
+-	stateSession
++	stateSession // the terminal is handed to a shell or the installer
+ )
+ 
+ // Model is the root Bubble Tea model.
+@@ -41,13 +44,20 @@
+ 	spinner       spinner.Model
+ 	errMsg        string // transient notice for the current screen
+ 
+-	login form
+-	newVM form
+-
+-	creds  sshx.Credentials
+-	client *sshx.Client
+-	mgr    *firecracker.Manager
+-	limits firecracker.HostLimits
++	local     bool // microVMs run on this machine instead of a remote server
++	localUser string
++	modeSel   int
++
++	login      form
++	localLogin form
++	newVM      form
++
++	creds       sshx.Credentials
++	host        hostConn
++	mgr         *firecracker.Manager
++	limits      firecracker.HostLimits
++	status      firecracker.Status
++	statusKnown bool
+ 
+ 	vms       []*vmEntry
+ 	sel       int
+@@ -58,13 +68,20 @@
+ func New(ctx context.Context, cfg config.Config, log *slog.Logger) *Model {
+ 	ctx, cancel := context.WithCancel(ctx)
+ 	sp := spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(styleAccent))
++	name := os.Getenv("USER")
++	if u, err := user.Current(); err == nil {
++		name = u.Username
++	}
+ 	return &Model{
+-		ctx: ctx, cancel: cancel, cfg: cfg, log: log, spinner: sp,
++		ctx: ctx, cancel: cancel, cfg: cfg, log: log, spinner: sp, localUser: name,
+ 		login: newForm([]field{
+ 			{label: "Username", placeholder: "ubuntu"},
+ 			{label: "Server IP address or hostname", placeholder: "192.168.122.10  or  ec2-3-81-87-140.compute-1.amazonaws.com"},
+ 			{label: "Password or .pem key file path", placeholder: "password, or ~/for-firecracker.pem", password: true},
+ 		}),
++		localLogin: newForm([]field{
++			{label: "sudo password for " + name, password: true},
++		}),
+ 	}
+ }
+ 
+@@ -92,15 +109,21 @@
+ 		}
+ 
+ 	case connectedMsg:
+-		m.client, m.mgr, m.limits, m.vms = msg.client, msg.mgr, msg.limits, msg.vms
++		m.host, m.mgr, m.limits, m.status, m.vms = msg.host, msg.mgr, msg.limits, msg.status, msg.vms
++		m.statusKnown = true
+ 		m.sel, m.errMsg = 0, ""
+ 		m.state = stateDashboard
+ 		return m, nil
+ 
+ 	case connectFailedMsg:
+ 		m.log.Warn("connect failed", "err", msg.err)
+-		m.state = stateLogin
+ 		m.errMsg = msg.err.Error()
++		if m.local {
++			m.state = stateLocalLogin
++			m.localLogin.inputs[0].SetValue("")
++			return m, m.localLogin.setFocus(0)
++		}
++		m.state = stateLogin
+ 		m.login.inputs[2].SetValue("")
+ 		return m, m.login.setFocus(2)
+ 
+@@ -116,13 +139,28 @@
+ 		m.openNewVMForm()
+ 		return m, textinput.Blink
+ 
++	case statusMsg:
++		if msg.err != nil {
++			m.errMsg = msg.err.Error()
++			return m, nil
++		}
++		m.limits, m.status, m.statusKnown = msg.limits, msg.status, true
++		return m, nil
++
++	case installDoneMsg:
++		m.state = stateDashboard
++		if msg.err != nil {
++			m.errMsg = "The installer exited with an error (see its output); nothing was changed if it stopped early."
++		}
++		return m, m.statusCmd()
++
+ 	case keysReadyMsg:
+ 		e := m.entry(msg.id)
+ 		if e == nil {
+ 			return m, nil
+ 		}
+ 		e.keys = msg.keys
+-		e.label = "creating microVM on the host (disk, key, network, boot)…"
++		e.label = "building the disk and starting the microVM…"
+ 		return m, m.provisionCmd(e)
+ 
+ 	case provisionedMsg:
+@@ -198,8 +236,12 @@
+ 	}
+ 
+ 	switch m.state {
++	case stateMode:
++		return m.updateMode(msg)
+ 	case stateLogin:
+ 		return m.updateLogin(msg)
++	case stateLocalLogin:
++		return m.updateLocalLogin(msg)
+ 	case stateDashboard:
+ 		return m.updateDashboard(msg)
+ 	case stateNewVM:
+@@ -249,19 +291,65 @@
+ 	}
+ }
+ 
++// hostLabel names where microVMs run, for headers and hints.
++func (m *Model) hostLabel() string {
++	if m.local {
++		return "this machine (" + m.localUser + ")"
++	}
++	return m.creds.User + "@" + m.hostPort()
++}
++
+ // shutdown cancels in-flight work, closes connections and quits. Running
+-// microVMs are left running; they are rediscovered on the next login.
++// microVMs are left running; they are rediscovered on the next start.
+ func (m *Model) shutdown() tea.Cmd {
+ 	m.cancel()
+ 	for _, e := range m.vms {
+ 		e.closeGuest()
+ 	}
+-	if m.client != nil {
+-		_ = m.client.Close()
++	if m.host != nil {
++		_ = m.host.Close()
+ 	}
+ 	return tea.Quit
+ }
+ 
++// ---- mode selection ---------------------------------------------------------
++
++func (m *Model) updateMode(msg tea.Msg) (tea.Model, tea.Cmd) {
++	k, ok := msg.(tea.KeyMsg)
++	if !ok {
++		return m, nil
++	}
++	switch k.String() {
++	case "up", "k":
++		m.modeSel = 0
++	case "down", "j":
++		m.modeSel = 1
++	case "1":
++		return m.chooseMode(false)
++	case "2":
++		return m.chooseMode(true)
++	case "enter":
++		return m.chooseMode(m.modeSel == 1)
++	case "q", "esc":
++		return m, m.shutdown()
++	}
++	return m, nil
++}
++
++func (m *Model) chooseMode(local bool) (tea.Model, tea.Cmd) {
++	m.local, m.errMsg = local, ""
++	if !local {
++		m.state = stateLogin
++		return m, m.login.setFocus(0)
++	}
++	if os.Geteuid() == 0 { // already root: no sudo password needed
++		m.state = stateConnecting
++		return m, tea.Batch(m.spinner.Tick, m.connectLocalCmd(""))
++	}
++	m.state = stateLocalLogin
++	return m, m.localLogin.setFocus(0)
++}
++
+ // ---- login ------------------------------------------------------------------
+ 
+ func (m *Model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
+@@ -271,6 +359,9 @@
+ 			return m, m.login.next()
+ 		case "shift+tab", "up":
+ 			return m, m.login.prev()
++		case "esc":
++			m.errMsg, m.state = "", stateMode
++			return m, nil
+ 		case "enter":
+ 			if !m.login.onLast() {
+ 				return m, m.login.next()
+@@ -318,6 +409,26 @@
+ 	return m, tea.Batch(m.spinner.Tick, m.connectCmd(m.creds))
+ }
+ 
++func (m *Model) updateLocalLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
++	if k, ok := msg.(tea.KeyMsg); ok {
++		switch k.String() {
++		case "esc":
++			m.errMsg, m.state = "", stateMode
++			return m, nil
++		case "enter":
++			pass := m.localLogin.value(0)
++			if pass == "" {
++				m.errMsg = "Enter your sudo password."
++				return m, nil
++			}
++			m.errMsg = ""
++			m.state = stateConnecting
++			return m, tea.Batch(m.spinner.Tick, m.connectLocalCmd(pass))
++		}
++	}
++	return m, m.localLogin.update(msg)
++}
++
+ // ---- dashboard --------------------------------------------------------------
+ 
+ func (m *Model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
+@@ -348,7 +459,19 @@
+ 			m.sel++
+ 		}
+ 	case "n":
++		if m.statusKnown {
++			if miss := m.status.Missing(); len(miss) > 0 {
++				m.errMsg = "Cannot create a microVM: missing " + strings.Join(miss, ", ") + "."
++				return m, nil
++			}
++		}
+ 		return m, m.refreshLimitsCmd()
++	case "i":
++		if !m.local {
++			m.errMsg = "Install runs on this machine only. On the server run: sudo fc-launcher install"
++			return m, nil
++		}
++		return m, m.installCmd()
+ 	case "enter":
+ 		return m.enterSelected()
+ 	case "d":
+@@ -381,7 +504,7 @@
+ 		m.state = stateSession
+ 		return m, m.openShell(e)
+ 	}
+-	e.working, e.label, e.err = true, "reconnecting through the host…", ""
++	e.working, e.label, e.err = true, "reconnecting…", ""
+ 	return m, tea.Batch(m.spinner.Tick, m.dialGuestCmd(e, true, 15*time.Second))
+ }
+ 
+@@ -390,9 +513,12 @@
+ func (m *Model) openNewVMForm() {
+ 	m.errMsg = ""
+ 	m.state = stateNewVM
++	minDisk := max(firecracker.MinDiskMiB, m.limits.MinDiskMiB)
++	// Any disk size from the minimum up works: the disk is built at the size you enter.
++	defDisk := min(max(2048, minDisk), max(m.limits.DiskMiB, minDisk))
+ 	m.newVM = newForm([]field{
+ 		{label: fmt.Sprintf("RAM in MiB   (max %d)", m.limits.MemMiB), value: strconv.Itoa(min(512, m.limits.MemMiB))},
+-		{label: fmt.Sprintf("Disk in MiB  (max %d)", m.limits.DiskMiB), value: strconv.Itoa(min(2048, m.limits.DiskMiB))},
++		{label: fmt.Sprintf("Disk in MiB  (min %d, max %d)", minDisk, m.limits.DiskMiB), value: strconv.Itoa(defDisk)},
+ 		{label: fmt.Sprintf("CPU cores    (max %d)", min(m.limits.CPUs, firecracker.MaxVCPUs)), value: strconv.Itoa(min(1, m.limits.CPUs))},
+ 	})
+ }
+diff -ruN a/internal/tui/view.go b/internal/tui/view.go
+--- a/internal/tui/view.go	2026-12-07 05:46:30.069990477 +0000
++++ b/internal/tui/view.go	2026-12-07 05:48:30.422513268 +0000
+@@ -40,15 +40,34 @@
+ 	var b strings.Builder
+ 	b.WriteString(styleTitle.Render("Firecracker microVM Launcher") + "\n")
+ 	switch m.state {
++	case stateMode:
++		b.WriteString(styleSubtitle.Render("Where should the microVMs run?") + "\n\n")
++		for i, label := range []string{"Remote server over SSH", "This machine (local)"} {
++			line := fmt.Sprintf("  %d  %s", i+1, label)
++			if i == m.modeSel {
++				line = styleSel.Render(fmt.Sprintf("▸ %d  %s", i+1, label))
++			}
++			b.WriteString(line + "\n")
++		}
++		b.WriteString("\n" + styleHelp.Render("↑/↓ or 1/2 choose  •  enter select  •  q quit"))
+ 	case stateLogin:
+ 		b.WriteString(styleSubtitle.Render("Log in to the server that runs Firecracker") + "\n\n")
+ 		b.WriteString(m.login.view() + "\n")
+ 		b.WriteString(m.errorLine())
+-		b.WriteString("\n" + styleHelp.Render("tab/↑↓ move  •  enter next / connect  •  ctrl+c quit"))
++		b.WriteString("\n" + styleHelp.Render("tab/↑↓ move  •  enter next / connect  •  esc back  •  ctrl+c quit"))
++	case stateLocalLogin:
++		b.WriteString(styleSubtitle.Render("microVMs will run on this machine; creating them needs root") + "\n\n")
++		b.WriteString(m.localLogin.view() + "\n")
++		b.WriteString(m.errorLine())
++		b.WriteString("\n" + styleHelp.Render("enter continue  •  esc back  •  ctrl+c quit"))
+ 	case stateConnecting:
+-		b.WriteString("\n" + m.spinner.View() + fmt.Sprintf(" Connecting to %s@%s and checking resources…", m.creds.User, m.hostPort()))
++		if m.local {
++			b.WriteString("\n" + m.spinner.View() + " Checking this machine…")
++		} else {
++			b.WriteString("\n" + m.spinner.View() + fmt.Sprintf(" Connecting to %s and checking resources…", m.hostLabel()))
++		}
+ 	case stateNewVM:
+-		b.WriteString(styleSubtitle.Render("New microVM on "+m.creds.User+"@"+m.hostPort()) + "\n")
++		b.WriteString(styleSubtitle.Render("New microVM on "+m.hostLabel()) + "\n")
+ 		b.WriteString(styleSubtitle.Render(fmt.Sprintf("Host now: %d CPUs · %d MiB RAM available · %d MiB disk free",
+ 			m.limits.CPUs, m.limits.MemMiB, m.limits.DiskMiB)) + "\n\n")
+ 		b.WriteString(m.newVM.view() + "\n")
+@@ -68,8 +87,8 @@
+ 
+ 	// Header: title on the left, host summary on the right.
+ 	title := styleTitle.Render("Firecracker microVM Launcher")
+-	summary := fmt.Sprintf("%s@%s · host: %d CPU · %d MiB RAM · %d MiB disk free",
+-		m.creds.User, m.hostPort(), m.limits.CPUs, m.limits.MemMiB, m.limits.DiskMiB)
++	summary := fmt.Sprintf("%s · host: %d CPU · %d MiB RAM · %d MiB disk free",
++		m.hostLabel(), m.limits.CPUs, m.limits.MemMiB, m.limits.DiskMiB)
+ 	gap := inner - lipgloss.Width(title) - len([]rune(summary))
+ 	head := title
+ 	if gap >= 1 {
+@@ -118,7 +137,7 @@
+ 		rows = append(rows, "")
+ 	}
+ 
+-	lines := []string{head, "", tableHead}
++	lines := []string{head, m.warnLine(inner), tableHead}
+ 	lines = append(lines, rows...)
+ 	lines = append(lines, styleHelp.Render(strings.Repeat("─", inner)))
+ 	lines = append(lines, m.detailLines(inner, dh)...)
+@@ -167,7 +186,11 @@
+ 	if m.confirmID != "" {
+ 		return styleErr.Render(trunc(fmt.Sprintf("Destroy %s and delete its disk and key? Press y to confirm, any other key to cancel.", m.confirmID), inner))
+ 	}
+-	return styleHelp.Render(trunc("↑/↓ select  •  enter open shell  •  n new microVM  •  d destroy  •  q quit (VMs keep running)", inner))
++	keys := "↑/↓ select  •  enter open shell  •  n new microVM  •  d destroy"
++	if m.local {
++		keys += "  •  i install Firecracker"
++	}
++	return styleHelp.Render(trunc(keys+"  •  q quit (VMs keep running)", inner))
+ }
+ 
+ func stateStyle(e *vmEntry) lipgloss.Style {
+@@ -217,6 +240,9 @@
+ // sshHint is the plain-OpenSSH command that reaches the microVM through the
+ // host with the generated key.
+ func (m *Model) sshHint(e *vmEntry) string {
++	if m.local {
++		return fmt.Sprintf("ssh -i %s root@%s", e.keys.PrivatePath, e.vm.GuestIP)
++	}
+ 	if m.creds.KeyPath == "" {
+ 		return fmt.Sprintf("ssh -i %s -J %s@%s root@%s", e.keys.PrivatePath, m.creds.User, m.hostPort(), e.vm.GuestIP)
+ 	}
+@@ -224,3 +250,19 @@
+ 	return fmt.Sprintf(`ssh -i %s -o ProxyCommand="ssh -i %s -p %d -W %%h:%%p %s@%s" root@%s`,
+ 		e.keys.PrivatePath, m.creds.KeyPath, m.creds.Port, m.creds.User, m.creds.Host, e.vm.GuestIP)
+ }
++
++// warnLine tells the user what the host still lacks before microVMs can be created.
++func (m *Model) warnLine(inner int) string {
++	if !m.statusKnown {
++		return ""
++	}
++	miss := m.status.Missing()
++	if len(miss) == 0 {
++		return ""
++	}
++	hint := "run 'sudo fc-launcher install' on the server"
++	if m.local {
++		hint = "press i to install"
++	}
++	return styleErr.Render(trunc("Not ready: missing "+strings.Join(miss, ", ")+"  -  "+hint, inner))
++}

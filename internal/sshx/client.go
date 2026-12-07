@@ -26,7 +26,8 @@ type Credentials struct {
 	Host     string
 	Port     int
 	User     string
-	Password string
+	Password string // used when KeyPath is empty
+	KeyPath  string // private key file (e.g. an EC2 .pem); takes precedence over Password
 }
 
 // Client is an authenticated SSH connection to the Firecracker host.
@@ -34,21 +35,26 @@ type Client struct {
 	conn *ssh.Client
 }
 
-// CommandError is returned when a remote command exits non-zero.
+// CommandError is returned when a remote command exits non-zero. It carries
+// the command's own output so the user sees what actually failed.
 type CommandError struct {
 	Stderr string
+	Stdout string
 	Err    error
 }
 
 func (e *CommandError) Error() string {
-	s := e.Stderr
-	if len(s) > 800 {
-		s = "…" + s[len(s)-800:]
+	out := e.Stderr
+	if out == "" {
+		out = e.Stdout // some tools report errors on stdout
 	}
-	if s == "" {
-		return fmt.Sprintf("remote command failed: %v", e.Err)
+	if len(out) > 3000 {
+		out = "…" + out[len(out)-3000:]
 	}
-	return fmt.Sprintf("remote command failed: %v\n%s", e.Err, s)
+	if out == "" {
+		return fmt.Sprintf("remote command failed: %v (the command printed no output)", e.Err)
+	}
+	return fmt.Sprintf("remote command failed: %v\n%s", e.Err, out)
 }
 
 func (e *CommandError) Unwrap() error { return e.Err }
@@ -59,18 +65,13 @@ func Dial(ctx context.Context, c Credentials, knownHostsPath string, timeout tim
 	if err != nil {
 		return nil, err
 	}
+	auth, err := authMethods(c)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &ssh.ClientConfig{
-		User: c.User,
-		Auth: []ssh.AuthMethod{
-			ssh.Password(c.Password),
-			ssh.KeyboardInteractive(func(_, _ string, qs []string, _ []bool) ([]string, error) {
-				ans := make([]string, len(qs))
-				for i := range ans {
-					ans[i] = c.Password
-				}
-				return ans, nil
-			}),
-		},
+		User:            c.User,
+		Auth:            auth,
 		HostKeyCallback: hostKey,
 		Timeout:         timeout,
 	}
@@ -116,7 +117,7 @@ func (c *Client) Run(ctx context.Context, cmd string, stdin io.Reader) (string, 
 		return "", ctx.Err()
 	case err := <-done:
 		if err != nil {
-			return stdout.String(), &CommandError{Stderr: strings.TrimSpace(stderr.String()), Err: err}
+			return stdout.String(), &CommandError{Stderr: strings.TrimSpace(stderr.String()), Stdout: strings.TrimSpace(stdout.String()), Err: err}
 		}
 		return stdout.String(), nil
 	}

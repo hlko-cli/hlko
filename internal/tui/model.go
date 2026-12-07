@@ -62,8 +62,8 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) *Model {
 		ctx: ctx, cancel: cancel, cfg: cfg, log: log, spinner: sp,
 		login: newForm([]field{
 			{label: "Username", placeholder: "ubuntu"},
-			{label: "Server IP address", placeholder: "192.168.122.10   (or ip:port)"},
-			{label: "Password", password: true},
+			{label: "Server IP address or hostname", placeholder: "192.168.122.10  or  ec2-3-81-87-140.compute-1.amazonaws.com"},
+			{label: "Password or .pem key file path", placeholder: "password, or ~/for-firecracker.pem", password: true},
 		}),
 	}
 }
@@ -278,7 +278,20 @@ func (m *Model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.submitLogin()
 		}
 	}
-	return m, m.login.update(msg)
+	cmd := m.login.update(msg)
+	m.syncSecretEcho()
+	return m, cmd
+}
+
+// syncSecretEcho masks the secret field like a password unless it looks like
+// a key-file path, which is shown in clear so it can be checked.
+func (m *Model) syncSecretEcho() {
+	in := &m.login.inputs[2]
+	if sshx.LooksLikePath(in.Value()) {
+		in.EchoMode = textinput.EchoNormal
+	} else {
+		in.EchoMode = textinput.EchoPassword
+	}
 }
 
 func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
@@ -286,7 +299,7 @@ func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
 	addr := m.login.value(1)
 	pass := m.login.value(2)
 	if user == "" || strings.TrimSpace(addr) == "" || pass == "" {
-		m.errMsg = "Username, server address and password are all required."
+		m.errMsg = "Username, server address and password (or .pem path) are all required."
 		return m, nil
 	}
 	host, port, err := sshx.ParseTarget(addr, m.cfg.DefaultSSHPort)
@@ -294,7 +307,12 @@ func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
 		m.errMsg = err.Error()
 		return m, nil
 	}
-	m.creds = sshx.Credentials{Host: host, Port: port, User: user, Password: pass}
+	password, keyPath, err := sshx.ParseSecret(pass)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.creds = sshx.Credentials{Host: host, Port: port, User: user, Password: password, KeyPath: keyPath}
 	m.errMsg = ""
 	m.state = stateConnecting
 	return m, tea.Batch(m.spinner.Tick, m.connectCmd(m.creds))

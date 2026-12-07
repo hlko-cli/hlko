@@ -8,6 +8,8 @@ VM_ID=$1 VCPUS=$2 MEM_MIB=$3 DISK_MIB=$4 PUBKEY_FILE=$5 BASE_DIR=$6 FC_BIN=$7
 
 log() { printf '[fc-launcher] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+# Report exactly which command failed (and where) for any unexpected error.
+trap 'rc=$?; log "ERROR: command failed (exit $rc) at line $LINENO: $BASH_COMMAND"' ERR
 
 [[ $VM_ID =~ ^fc-[a-f0-9]{6}$ ]] || die "invalid VM id"
 for n in "$VCPUS" "$MEM_MIB" "$DISK_MIB"; do [[ $n =~ ^[0-9]+$ ]] || die "non-numeric resource value"; done
