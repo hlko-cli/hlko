@@ -1,61 +1,66 @@
 # fc-launcher
 
-A terminal UI that logs in to a Firecracker host over SSH, creates a microVM with the
-resources you choose, and drops you into a shell inside it using the host as an SSH jump server.
+A terminal app (Go + Bubble Tea) for managing SSH servers and Firecracker microVMs on them.
 
 ```
-┌──────────────┐  ssh (password)   ┌────────────────────┐  direct-tcpip   ┌──────────────┐
-│ your machine │ ────────────────▶ │ Firecracker host   │ ──────────────▶ │ microVM      │
-│ fc-launcher  │   key-auth over the jump channel          │ 172.16.x.2   │
-└──────────────┘ ────────────────────────────────────────────────────────▶ └──────────────┘
+startup menu ─ Official Server ─┐
+              Self-hosted Servers ─┼─ log in (email + password + email code) ─┐
+              Add Server           │                                          ├─ saved SSH servers ─ connect
+              Local Mode ──────────┴─ master password (local SQLite) ─────────┘        │
+                                                         ┌──────────────────────────────┤
+                                                    Main Server (terminal)     Firecracker (microVMs)
 ```
 
-## Flow
-
-1. Prompt for **username**, **server IP** (`ip` or `ip:port`) and **password**; connect (host key is trusted on first use and stored in `~/.config/fc-launcher/known_hosts`).
-2. Read host limits (CPUs, `MemAvailable`, free disk) and prompt for **RAM**, **disk**, **CPU cores**. Values must be ≥ the minimum and ≤ what the host has.
-3. Generate an ed25519 key pair **locally** (`~/.local/share/fc-launcher/keys/<vm-id>/`, mode 0600).
-4. On the host (via `sudo` unless you log in as root): copy the base rootfs, grow it to the requested size, write the public key into `/root/.ssh/authorized_keys` of the microVM disk, create a tap device with a private /30, and start Firecracker.
-5. Wait for the microVM's sshd by dialing through the host, authenticate with the generated key, and open an interactive shell.
-6. When the shell exits: reopen it, destroy the VM (stops Firecracker, removes tap/NAT/disk and the local key), or quit leaving it running. A plain `ssh -J` command for reconnecting is shown.
-
-## Host requirements (the VM you log in to)
-
-- Linux with `/dev/kvm` (nested virtualization if the host is itself a VM)
-- `firecracker` binary (default `/usr/local/bin/firecracker`, see `--firecracker-bin`)
-- Tools: `ip`, `mount`, `e2fsck`, `resize2fs`, `flock`, `iptables` (optional, for NAT), `bash`
-- Under the base dir (default `/var/lib/fc-launcher`, see `--base-dir`):
-  - `vmlinux` – a Firecracker-compatible guest kernel with `CONFIG_IP_PNP` (the VM IP is set via the kernel `ip=` boot arg)
-  - `rootfs.ext4` – an ext4 root filesystem with **sshd installed and enabled** and root key login allowed (`PermitRootLogin prohibit-password`)
-- The login user must be root or have `sudo` (the login password is used for `sudo -S`)
-
-## Build & run
+## Build
 
 ```sh
-make tidy      # resolves dependencies, writes go.sum (needs network once)
-make test
-make build     # → bin/fc-launcher
-./bin/fc-launcher
+go get modernc.org/sqlite@latest   # pure-Go SQLite driver, no CGO
+go mod tidy
+make test && make build
 ```
 
-Flags: `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`. Logs go to `~/.local/share/fc-launcher/fc-launcher.log` (never the terminal, never secrets). Linux/macOS only.
+Flags: `--official-url`, `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`.
+`fc-launcher install [-dir ... -force]` installs Firecracker, the guest kernel and an Ubuntu OS template on the machine it runs on (root). The launcher uses it to install on a server.
+
+## Security model
+
+- A random 256-bit **vault key** encrypts SSH passwords/private keys with AES-256-GCM (bound to the record id).
+- The vault key is stored only **wrapped** by a KEK derived from your password with Argon2id. Changing the password re-wraps the vault key; credentials are not re-encrypted.
+- Encryption and decryption happen on this machine, for both local storage (SQLite) and the account server.
+- Session cookies live only in memory and are dropped at exit (the app also signs out). No vault recovery.
+- SSH goes directly from this machine to your server. Host keys are pinned per saved server by SHA-256 fingerprint; an unknown key asks you, a changed key is refused.
+- The app refuses to log in to an account server that does not require the email code.
+
+## Account server contract
+
+Authentication uses Better Auth defaults (`/api/auth/sign-up/email`, `/api/auth/email-otp/verify-email`, `/api/auth/sign-in/email` with the two-factor plugin: `/api/auth/two-factor/send-otp` and `/verify-otp`, `/api/auth/change-password`, `/api/auth/sign-out`). Two endpoints are this app's own and must be implemented on the account server:
+
+| Method | Path | Body / response |
+|---|---|---|
+| GET | `/api/vault` | `{"wrapped": {...}}` or 404 when none |
+| PUT | `/api/vault` | `{"wrapped": {...}}` (the wrapped vault key) |
+| GET | `/api/servers` | `{"servers": [Record]}` |
+| PUT | `/api/servers/{id}` | a `Record` (upsert) |
+| DELETE | `/api/servers/{id}` | |
+
+A `Record` is `{id, name, host, port, username, auth, fingerprint, secretEnc}`; `secretEnc` is ciphertext. Changing a password calls change-password and then uploads the re-wrapped vault; these two calls are not atomic.
+
+## Firecracker
+
+Everything runs over the SSH connection; no agent is needed. OS templates live in `<base>/templates/<name>/rootfs.d`; each microVM's ext4 disk is built at exactly the size you enter (down to the template's minimum). microVMs can be created, started, stopped, restarted and destroyed; destroying removes the disk, tap device, NAT rule and the local key.
 
 ## Layout
 
 ```
-cmd/fc-launcher/        entrypoint, flags, wiring
-internal/config/        defaults + validation
-internal/logging/       file logger (slog)
-internal/keygen/        ed25519 key generation
-internal/sshx/          ssh client, TOFU host keys, jump hop, interactive shell
-internal/firecracker/   Spec/limits validation, Manager, embedded provision.sh / destroy.sh
-internal/tui/           Bubble Tea model, forms, commands, views
+cmd/fc-launcher/        entrypoint, flags, `install` subcommand
+internal/vault/         Argon2id + AES-256-GCM envelope encryption
+internal/storage/       local SQLite (account servers, local vault, local SSH servers)
+internal/servers/       saved-server model, validation, credential encryption
+internal/api/           account server HTTPS client (Better Auth + vault/servers endpoints)
+internal/sshx/          SSH client, fingerprint pinning, jump hop, interactive shell
+internal/firecracker/   microVM manager + embedded provision/control/destroy scripts
+internal/installer/     Firecracker / kernel / Ubuntu template installer
+internal/tui/           Bubble Tea screens
 ```
 
-## Security notes
-
-- Host keys: trust-on-first-use; a changed key is rejected.
-- The microVM's host key is not pinned (new VM, private /30, reached only through the authenticated host connection).
-- The password is held in memory only and is sent to `sudo` over stdin, never on a command line.
-- Firecracker runs without the jailer in this version; use it for local/dev VMs.
-- All remote arguments are shell-quoted and VM IDs are validated (`fc-xxxxxx`) in Go and in the scripts.
+Not implemented yet (architecture leaves room): folder sync, LLM sharing over SSH tunnels, multi-user collaboration, shared microVMs/terminals.

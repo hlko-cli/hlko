@@ -43,3 +43,10 @@ func TestParseList(t *testing.T) {
 		t.Fatalf("unexpected second entry: %+v", got[1])
 	}
 }
+
+func TestParseTemplates(t *testing.T) {
+	got := parseTemplates("ubuntu-24.04-noble 1100\ndefault 900\nBad_Name 5\nlegacy-image 1500\nx notanumber\n")
+	if len(got) != 3 || got[0].Name != "ubuntu-24.04-noble" || got[0].MinDiskMiB != 1100 || got[2].Name != "legacy-image" {
+		t.Fatalf("unexpected templates: %+v", got)
+	}
+}

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Provision and boot a Firecracker microVM. Must run as root.
-# Args: VM_ID VCPUS MEM_MIB DISK_MIB PUBKEY_FILE BASE_DIR FC_BIN
+# Args: VM_ID VCPUS MEM_MIB DISK_MIB PUBKEY_FILE BASE_DIR FC_BIN TEMPLATE
 # Prints FC_* key=value lines on stdout; all logging goes to stderr.
 set -Eeuo pipefail
 
-VM_ID=$1 VCPUS=$2 MEM_MIB=$3 DISK_MIB=$4 PUBKEY_FILE=$5 BASE_DIR=$6 FC_BIN=$7
+VM_ID=$1 VCPUS=$2 MEM_MIB=$3 DISK_MIB=$4 PUBKEY_FILE=$5 BASE_DIR=$6 FC_BIN=$7 TEMPLATE=${8:-default}
 
 log() { printf '[fc-launcher] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -12,6 +12,7 @@ die() { log "ERROR: $*"; exit 1; }
 trap 'rc=$?; log "ERROR: command failed (exit $rc) at line $LINENO: $BASH_COMMAND"' ERR
 
 [[ $VM_ID =~ ^fc-[a-f0-9]{6}$ ]] || die "invalid VM id"
+[[ $TEMPLATE =~ ^[a-z0-9][a-z0-9._-]{0,60}$ ]] || die "invalid template name"
 for n in "$VCPUS" "$MEM_MIB" "$DISK_MIB"; do [[ $n =~ ^[0-9]+$ ]] || die "non-numeric resource value"; done
 
 KERNEL="$BASE_DIR/vmlinux"
@@ -37,13 +38,36 @@ trap cleanup EXIT
 # ---- preflight -------------------------------------------------------------
 [ -e /dev/kvm ] || die "/dev/kvm not found (enable KVM / nested virtualization)"
 { [ -x "$FC_BIN" ] || command -v "$FC_BIN" >/dev/null; } || die "firecracker binary not found: $FC_BIN"
-for t in ip mount umount cp truncate e2fsck resize2fs flock stat install; do
+for t in ip mount umount truncate flock stat install; do
   command -v "$t" >/dev/null || die "missing tool: $t"
 done
-[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL"
-[ -f "$BASE_ROOTFS" ] || die "base rootfs missing: $BASE_ROOTFS"
-base_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
-[ "$DISK_MIB" -ge "$base_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the base rootfs (${base_mib} MiB)"
+[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: fc-launcher install)"
+
+# Base root filesystem for the chosen template: a directory tree (the disk is built at
+# exactly the requested size) or, for older installs, a fixed-size image that is
+# copied and grown.
+case "$TEMPLATE" in
+  default)      TREE="$BASE_DIR/rootfs.d";                MINFILE="$BASE_DIR/rootfs.min-mib" ;;
+  legacy-image) TREE="";                                  MINFILE="" ;;
+  *)            TREE="$BASE_DIR/templates/$TEMPLATE/rootfs.d"; MINFILE="$BASE_DIR/templates/$TEMPLATE/min-mib" ;;
+esac
+if [ -n "$TREE" ] && [ -d "$TREE" ]; then
+  MODE=build
+  command -v mkfs.ext4 >/dev/null || die "missing tool: mkfs.ext4"
+  if [ -f "$MINFILE" ]; then
+    min_mib=$(cat "$MINFILE")
+  else
+    min_mib=$(( $(du -sm "$TREE" | cut -f1) * 115 / 100 + 96 ))
+  fi
+elif [ -z "$TREE" ] && [ -f "$BASE_ROOTFS" ]; then
+  MODE=resize
+  for t in cp e2fsck resize2fs; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+  min_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
+else
+  die "OS template '$TEMPLATE' not found under $BASE_DIR (run: fc-launcher install)"
+fi
+[[ $min_mib =~ ^[0-9]+$ ]] || die "invalid minimum disk size '$min_mib'"
+[ "$DISK_MIB" -ge "$min_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the minimum for this image (${min_mib} MiB)"
 
 # ---- allocate an index (tap device + /30 subnet) under a lock --------------
 mkdir -p "$BASE_DIR/vms"
@@ -68,13 +92,20 @@ MAC=$(printf 'AA:FC:%02X:%02X:%02X:%02X' 172 16 "$O3" $((O4 + 2)))
 mkdir -p "$VM_DIR"
 echo "$IDX" > "$VM_DIR/index"
 
-# ---- disk: copy, grow, inject the public key -------------------------------
+# ---- disk: build (or copy+grow) at the requested size, then inject the key --
 ROOTFS="$VM_DIR/rootfs.ext4"
-log "creating ${DISK_MIB} MiB root disk"
-cp --sparse=always "$BASE_ROOTFS" "$ROOTFS"
-truncate -s "${DISK_MIB}M" "$ROOTFS"
-e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || [ $? -le 1 ] || die "filesystem check failed"
-resize2fs "$ROOTFS" >/dev/null 2>&1 || die "resize2fs failed"
+if [ "$MODE" = build ]; then
+  log "building ${DISK_MIB} MiB ext4 root disk from $TREE"
+  truncate -s "${DISK_MIB}M" "$ROOTFS"
+  mkfs.ext4 -F -q -L fc-rootfs -m 1 -i 8192 -E root_owner=0:0 -d "$TREE" "$ROOTFS" \
+    || die "mkfs.ext4 failed (is ${DISK_MIB} MiB too small for the image contents?)"
+else
+  log "creating ${DISK_MIB} MiB root disk from the base image"
+  cp --sparse=always "$BASE_ROOTFS" "$ROOTFS"
+  truncate -s "${DISK_MIB}M" "$ROOTFS"
+  e2fsck -fy "$ROOTFS" >/dev/null 2>&1 || [ $? -le 1 ] || die "filesystem check failed"
+  resize2fs "$ROOTFS" >/dev/null 2>&1 || die "resize2fs failed"
+fi
 
 log "installing SSH public key"
 MNT=$(mktemp -d)

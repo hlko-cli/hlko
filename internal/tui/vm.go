@@ -16,6 +16,8 @@ const (
 	vmNoKey // exists on the host but this machine has no key for it
 	vmFailed
 	vmDestroying
+	vmStarting
+	vmStopping
 )
 
 // vmEntry is one microVM in the dashboard.
@@ -32,7 +34,7 @@ type vmEntry struct {
 }
 
 func (e *vmEntry) busy() bool {
-	return e.working || e.state == vmCreating || e.state == vmDestroying
+	return e.working || e.state == vmCreating || e.state == vmDestroying || e.state == vmStarting || e.state == vmStopping
 }
 
 func (e *vmEntry) closeGuest() {
@@ -56,6 +58,10 @@ func (e *vmEntry) stateText() string {
 		return "failed"
 	case vmDestroying:
 		return "destroying…"
+	case vmStarting:
+		return "starting…"
+	case vmStopping:
+		return "stopping…"
 	}
 	return "?"
 }

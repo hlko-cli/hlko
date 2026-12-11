@@ -99,3 +99,8 @@ func Interactive(ctx context.Context, cl *ssh.Client, in, out *os.File) error {
 	}
 	return err
 }
+
+// Shell runs an interactive login shell on the host itself ("Main Server").
+func (c *Client) Shell(ctx context.Context, in, out *os.File) error {
+	return Interactive(ctx, c.conn, in, out)
+}

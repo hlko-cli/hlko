@@ -26,3 +26,16 @@ func TestSpecValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestSpecValidateImageMinimum(t *testing.T) {
+	limits := HostLimits{CPUs: 4, MemMiB: 2048, DiskMiB: 10000, MinDiskMiB: 1200}
+	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 1000}).Validate(limits); err == nil {
+		t.Fatal("disk below the image minimum must be rejected")
+	}
+	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 1200}).Validate(limits); err != nil {
+		t.Fatalf("disk equal to the image minimum must be accepted: %v", err)
+	}
+	if err := (Spec{VCPUs: 1, MemMiB: 512, DiskMiB: 7777}).Validate(limits); err != nil {
+		t.Fatalf("any size between min and max must be accepted: %v", err)
+	}
+}

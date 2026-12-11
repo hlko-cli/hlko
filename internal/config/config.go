@@ -29,16 +29,15 @@ type Config struct {
 	// Local settings.
 	DataDir        string // generated keys live under DataDir/keys/<vm-id>/
 	LogPath        string
-	KnownHostsPath string
+	DBPath         string // SQLite: account servers, local-mode vault and servers
+
+	// OfficialServerURL is the account server behind the "Official Server" menu entry.
+	OfficialServerURL string
 }
 
 // Default returns the default configuration.
 func Default() (Config, error) {
 	dataHome, err := xdgDir("XDG_DATA_HOME", ".local/share")
-	if err != nil {
-		return Config{}, err
-	}
-	configHome, err := xdgDir("XDG_CONFIG_HOME", ".config")
 	if err != nil {
 		return Config{}, err
 	}
@@ -52,7 +51,9 @@ func Default() (Config, error) {
 		BootTimeout:    60 * time.Second,
 		DataDir:        dataDir,
 		LogPath:        filepath.Join(dataDir, appName+".log"),
-		KnownHostsPath: filepath.Join(configHome, appName, "known_hosts"),
+		DBPath:         filepath.Join(dataDir, appName+".db"),
+
+		OfficialServerURL: "https://accounts.fc-launcher.example",
 	}, nil
 }
 

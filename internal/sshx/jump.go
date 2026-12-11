@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -17,14 +18,18 @@ type GuestConfig struct {
 	Timeout time.Duration // per-attempt handshake timeout
 }
 
-// DialGuest opens a direct-tcpip channel through the host to the microVM
-// (the equivalent of `ssh -J host guest`) and authenticates with the key.
+// DialFunc opens a connection to addr from the host's point of view: an SSH
+// direct-tcpip channel for a remote host, a plain TCP dial for this machine.
+type DialFunc func(network, addr string) (net.Conn, error)
+
+// DialGuest opens a connection to the microVM through dial (for a remote host
+// this is the equivalent of `ssh -J host guest`) and authenticates with the key.
 //
 // The microVM host key is not pinned: the VM is created seconds earlier, its
 // address is a private /30 reachable only through the already-authenticated
 // host connection, and its key is regenerated for every VM.
-func (c *Client) DialGuest(ctx context.Context, g GuestConfig) (*ssh.Client, error) {
-	conn, err := c.conn.Dial("tcp", g.Addr)
+func DialGuest(ctx context.Context, dial DialFunc, g GuestConfig) (*ssh.Client, error) {
+	conn, err := dial("tcp", g.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("jump to %s: %w", g.Addr, err)
 	}
@@ -64,12 +69,12 @@ func (c *Client) DialGuest(ctx context.Context, g GuestConfig) (*ssh.Client, err
 }
 
 // WaitForGuest retries DialGuest until the microVM's sshd answers or total elapses.
-func (c *Client) WaitForGuest(ctx context.Context, g GuestConfig, total time.Duration) (*ssh.Client, error) {
+func WaitForGuest(ctx context.Context, dial DialFunc, g GuestConfig, total time.Duration) (*ssh.Client, error) {
 	deadline := time.NewTimer(total)
 	defer deadline.Stop()
 	var last error
 	for {
-		cl, err := c.DialGuest(ctx, g)
+		cl, err := DialGuest(ctx, dial, g)
 		if err == nil {
 			return cl, nil
 		}

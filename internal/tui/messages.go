@@ -5,20 +5,95 @@ import (
 
 	"github.com/saumyadip/fc-launcher/internal/firecracker"
 	"github.com/saumyadip/fc-launcher/internal/keygen"
+	"github.com/saumyadip/fc-launcher/internal/servers"
 	"github.com/saumyadip/fc-launcher/internal/sshx"
+	"github.com/saumyadip/fc-launcher/internal/storage"
 )
 
-type connectedMsg struct {
-	client *sshx.Client
-	mgr    *firecracker.Manager
-	limits firecracker.HostLimits
-	vms    []*vmEntry // microVMs already present on the host
+// ---- accounts and storage ----
+
+type accountServersMsg struct {
+	list []storage.AccountServer
+	err  error
 }
 
-type connectFailedMsg struct{ err error }
+type accountServerSavedMsg struct{ err error }
 
-type limitsMsg struct {
-	limits firecracker.HostLimits
+type registerDoneMsg struct{ err error }
+
+type verifyDoneMsg struct{ err error }
+
+type resendDoneMsg struct{ err error }
+
+type loginPasswordDoneMsg struct{ err error }
+
+type localVaultMsg struct {
+	exists bool
+	err    error
+}
+
+// unlockedMsg reports that the vault is open (after OTP + vault for an
+// account, or master password for local mode) and carries the saved servers.
+type unlockedMsg struct {
+	key     []byte
+	svc     *servers.Service
+	records []servers.Record
+	online  bool
+	stage   string // "otp" or "vault": where to return on error
+	err     error
+}
+
+type recordsMsg struct {
+	records []servers.Record
+	notice  string
+	err     error
+}
+
+type passwordChangedMsg struct{ err error }
+
+type logoutDoneMsg struct{}
+
+// ---- ssh connection ----
+
+type sshConnectedMsg struct {
+	client  *sshx.Client
+	srv     servers.Server
+	updated *servers.Record // set when a fingerprint was just trusted
+}
+
+type sshFailedMsg struct{ err error }
+
+type hostKeyMsg struct {
+	err *sshx.HostKeyError
+	srv servers.Server
+}
+
+// ---- firecracker ----
+
+type fcReadyMsg struct {
+	limits    firecracker.HostLimits
+	status    firecracker.Status
+	templates []firecracker.Template
+	vms       []*vmEntry
+}
+
+type fcSudoMsg struct{ err error } // sudo needs a (different) password
+
+type fcFailedMsg struct{ err error }
+
+type fcRefreshMsg struct {
+	limits    firecracker.HostLimits
+	status    firecracker.Status
+	templates []firecracker.Template
+	err       error
+	openForm  bool
+}
+
+type installDoneMsg struct{ err error }
+
+type controlDoneMsg struct {
+	id     string
+	action string
 	err    error
 }
 
@@ -52,7 +127,7 @@ type stepFailedMsg struct {
 }
 
 type sessionEndedMsg struct {
-	id  string
+	id  string // "" for the host's own shell
 	err error
 }
 

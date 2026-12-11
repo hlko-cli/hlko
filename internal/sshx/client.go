@@ -1,33 +1,45 @@
 // Package sshx wraps golang.org/x/crypto/ssh with the pieces this app needs:
-// password login with trust-on-first-use host keys, remote command execution,
+// password or key login with fingerprint-pinned host keys, remote command execution,
 // and a jump (direct-tcpip) hop to the microVM.
 package sshx
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// Credentials identify the Firecracker host login.
+// Credentials identify the SSH login.
 type Credentials struct {
-	Host     string
-	Port     int
-	User     string
-	Password string // used when KeyPath is empty
-	KeyPath  string // private key file (e.g. an EC2 .pem); takes precedence over Password
+	Host        string
+	Port        int
+	User        string
+	Password    string // used when KeyPEM is empty
+	KeyPEM      []byte // private key; takes precedence over Password
+	Fingerprint string // trusted host key, "SHA256:..."; empty means unknown
+}
+
+// HostKeyError reports a host key that is not trusted yet (Known empty) or
+// that differs from the trusted fingerprint (Known set).
+type HostKeyError struct {
+	Host        string
+	Fingerprint string // what the server presented
+	Known       string // what was trusted before, if anything
+}
+
+func (e *HostKeyError) Error() string {
+	if e.Known == "" {
+		return fmt.Sprintf("host key of %s is not trusted yet (%s)", e.Host, e.Fingerprint)
+	}
+	return fmt.Sprintf("host key of %s changed: expected %s, got %s (possible MITM)", e.Host, e.Known, e.Fingerprint)
 }
 
 // Client is an authenticated SSH connection to the Firecracker host.
@@ -52,28 +64,34 @@ func (e *CommandError) Error() string {
 		out = "…" + out[len(out)-3000:]
 	}
 	if out == "" {
-		return fmt.Sprintf("remote command failed: %v (the command printed no output)", e.Err)
+		return fmt.Sprintf("command failed: %v (the command printed no output)", e.Err)
 	}
-	return fmt.Sprintf("remote command failed: %v\n%s", e.Err, out)
+	return fmt.Sprintf("command failed: %v\n%s", e.Err, out)
 }
 
 func (e *CommandError) Unwrap() error { return e.Err }
 
-// Dial connects and authenticates to the host with a password.
-func Dial(ctx context.Context, c Credentials, knownHostsPath string, timeout time.Duration) (*Client, error) {
-	hostKey, err := tofuCallback(knownHostsPath)
-	if err != nil {
-		return nil, err
-	}
+// Dial connects and authenticates. The server's host key must match
+// c.Fingerprint; otherwise a *HostKeyError is returned so the caller can ask
+// the user whether to trust it.
+func Dial(ctx context.Context, c Credentials, timeout time.Duration) (*Client, error) {
 	auth, err := authMethods(c)
 	if err != nil {
 		return nil, err
 	}
+	var hkErr *HostKeyError
 	cfg := &ssh.ClientConfig{
-		User:            c.User,
-		Auth:            auth,
-		HostKeyCallback: hostKey,
-		Timeout:         timeout,
+		User: c.User,
+		Auth: auth,
+		HostKeyCallback: func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+			got := ssh.FingerprintSHA256(key)
+			if c.Fingerprint != "" && got == c.Fingerprint {
+				return nil
+			}
+			hkErr = &HostKeyError{Host: hostname, Fingerprint: got, Known: c.Fingerprint}
+			return hkErr
+		},
+		Timeout: timeout,
 	}
 	addr := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 	d := net.Dialer{Timeout: timeout}
@@ -85,11 +103,17 @@ func Dial(ctx context.Context, c Credentials, knownHostsPath string, timeout tim
 	sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 	if err != nil {
 		nc.Close()
+		if hkErr != nil {
+			return nil, hkErr
+		}
 		return nil, fmt.Errorf("ssh handshake with %s: %w", addr, err)
 	}
 	_ = nc.SetDeadline(time.Time{})
 	return &Client{conn: ssh.NewClient(sc, chans, reqs)}, nil
 }
+
+// Dial opens a direct-tcpip channel through the host to addr.
+func (c *Client) Dial(network, addr string) (net.Conn, error) { return c.conn.Dial(network, addr) }
 
 // Close closes the connection.
 func (c *Client) Close() error { return c.conn.Close() }
@@ -132,41 +156,3 @@ func (c *Client) WriteFile(ctx context.Context, path string, data []byte, mode o
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-
-// tofuCallback implements trust-on-first-use: unknown hosts are recorded in
-// path; a changed key for a known host is rejected.
-func tofuCallback(path string) (ssh.HostKeyCallback, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create known_hosts dir: %w", err)
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open known_hosts: %w", err)
-	}
-	f.Close()
-
-	var mu sync.Mutex
-	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		mu.Lock()
-		defer mu.Unlock()
-		check, err := knownhosts.New(path)
-		if err != nil {
-			return err
-		}
-		err = check(hostname, remote, key)
-		var ke *knownhosts.KeyError
-		if !errors.As(err, &ke) {
-			return err // nil (known & matching) or an unrelated error
-		}
-		if len(ke.Want) > 0 {
-			return fmt.Errorf("host key for %s changed (possible MITM); if expected, remove its entry from %s", hostname, path)
-		}
-		kf, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		defer kf.Close()
-		_, err = fmt.Fprintln(kf, knownhosts.Line([]string{hostname}, key))
-		return err
-	}, nil
-}

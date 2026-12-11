@@ -1,12 +1,13 @@
-// Command fc-launcher is a terminal UI that logs in to a Firecracker host over
-// SSH, provisions a microVM there, and drops you into a shell inside it using
-// the host as an SSH jump server.
+// Command fc-launcher is a terminal application for managing SSH servers and
+// Firecracker microVMs on them. Saved servers live in a local encrypted vault
+// (Local Mode) or on an account server; credentials are encrypted client-side.
 package main
 
 import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,7 +15,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/saumyadip/fc-launcher/internal/config"
+	"github.com/saumyadip/fc-launcher/internal/installer"
 	"github.com/saumyadip/fc-launcher/internal/logging"
+	"github.com/saumyadip/fc-launcher/internal/storage"
 	"github.com/saumyadip/fc-launcher/internal/tui"
 )
 
@@ -24,6 +27,9 @@ var version = "dev"
 func main() { os.Exit(run()) }
 
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "install" {
+		return runInstall(os.Args[2:])
+	}
 	cfg, err := config.Default()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -31,7 +37,8 @@ func run() int {
 	}
 
 	var showVersion bool
-	flag.StringVar(&cfg.BaseDir, "base-dir", cfg.BaseDir, "directory on the host holding vmlinux, rootfs.ext4 and per-VM state")
+	flag.StringVar(&cfg.OfficialServerURL, "official-url", cfg.OfficialServerURL, "account server behind the \"Official Server\" menu entry")
+	flag.StringVar(&cfg.BaseDir, "base-dir", cfg.BaseDir, "directory on the SSH server holding vmlinux, OS templates and per-VM state")
 	flag.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "path to the firecracker binary on the host")
 	flag.DurationVar(&cfg.BootTimeout, "boot-timeout", cfg.BootTimeout, "how long to wait for the microVM's sshd")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
@@ -54,13 +61,53 @@ func run() int {
 	defer closeLog()
 	log.Info("starting", "version", version)
 
+	db, err := storage.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	defer db.Close()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	prog := tea.NewProgram(tui.New(ctx, cfg, log), tea.WithAltScreen(), tea.WithContext(ctx))
+	prog := tea.NewProgram(tui.New(ctx, cfg, log, db), tea.WithAltScreen(), tea.WithContext(ctx))
 	if _, err := prog.Run(); err != nil {
 		log.Error("program exited with error", "err", err)
 		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+// runInstall implements `fc-launcher install`: it installs Firecracker, the
+// guest kernel and the Ubuntu root filesystem on this machine. Needs root.
+func runInstall(args []string) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	var o installer.Options
+	var verbose bool
+	fs.StringVar(&o.Dir, "dir", "/var/lib/fc-launcher", "state directory")
+	fs.StringVar(&o.BinDir, "bin-dir", "/usr/local/bin", "where firecracker and jailer are installed")
+	fs.StringVar(&o.FCVersion, "fc-version", "", "Firecracker release tag, e.g. v1.13.1 (default: latest)")
+	fs.StringVar(&o.KernelSeries, "kernel-series", "", "guest kernel series, e.g. 6.1 (default: newest)")
+	fs.StringVar(&o.UbuntuRelease, "ubuntu-release", "", "Ubuntu codename, e.g. noble (default: latest LTS)")
+	fs.StringVar(&o.Components, "components", "firecracker,kernel,rootfs", "comma separated subset of: firecracker,kernel,rootfs")
+	fs.BoolVar(&o.Force, "force", false, "reinstall even if already present")
+	fs.BoolVar(&verbose, "v", false, "debug logging")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := installer.Run(ctx, o); err != nil {
+		slog.Error("install failed", "err", err)
 		return 1
 	}
 	return 0

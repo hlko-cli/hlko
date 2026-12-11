@@ -1,39 +1,40 @@
 package sshx
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
 
-func TestParseSecret(t *testing.T) {
-	dir := t.TempDir()
-	pem := filepath.Join(dir, "for-firecracker.pem")
-	if err := os.WriteFile(pem, []byte("x"), 0o600); err != nil {
+func TestReadKeyFile(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	block, err := ssh.MarshalPrivateKey(priv, "t")
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	if pw, kp, err := ParseSecret("hunter2"); err != nil || pw != "hunter2" || kp != "" {
-		t.Fatalf("password: got %q %q %v", pw, kp, err)
+	dir := t.TempDir()
+	good := filepath.Join(dir, "k.pem")
+	if err := os.WriteFile(good, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if pw, kp, err := ParseSecret(pem); err != nil || pw != "" || kp != pem {
-		t.Fatalf("key path: got %q %q %v", pw, kp, err)
-	}
-	if _, _, err := ParseSecret(filepath.Join(dir, "missing.pem")); err == nil {
-		t.Fatal("expected error for missing key file")
+	if _, err := ReadKeyFile(good); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
-	if _, kp, err := ParseSecret("~/for-firecracker.pem"); err != nil || kp != pem {
-		t.Fatalf("~ expansion: got %q %v", kp, err)
+	if _, err := ReadKeyFile("~/k.pem"); err != nil {
+		t.Fatalf("~ expansion: %v", err)
 	}
-}
-
-func TestLooksLikePath(t *testing.T) {
-	for in, want := range map[string]bool{
-		"hunter2": false, "/etc/key": true, "~/k.pem": true, "k.pem": true, "./k": true, "p@ss.word": false,
-	} {
-		if got := LooksLikePath(in); got != want {
-			t.Errorf("LooksLikePath(%q) = %v, want %v", in, got, want)
-		}
+	bad := filepath.Join(dir, "bad.pem")
+	_ = os.WriteFile(bad, []byte("not a key"), 0o600)
+	if _, err := ReadKeyFile(bad); err == nil {
+		t.Fatal("garbage must be rejected")
+	}
+	if _, err := ReadKeyFile(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing file must be rejected")
 	}
 }

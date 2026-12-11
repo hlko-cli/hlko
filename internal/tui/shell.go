@@ -5,17 +5,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-
-	"golang.org/x/crypto/ssh"
-
-	"github.com/saumyadip/fc-launcher/internal/sshx"
 )
 
-// shellCmd adapts the interactive microVM shell to Bubble Tea's ExecCommand,
-// so the TUI releases the terminal while the shell runs and restores it after.
+// shellCmd adapts an interactive shell to Bubble Tea's ExecCommand, so the TUI
+// releases the terminal while the shell runs and restores it after.
 type shellCmd struct {
 	ctx    context.Context
-	guest  *ssh.Client
+	run    func(ctx context.Context, in, out *os.File) error
 	label  string
 	stdin  io.Reader
 	stdout io.Writer
@@ -34,6 +30,6 @@ func (s *shellCmd) Run() error {
 	if !ok {
 		out = os.Stdout
 	}
-	fmt.Fprintf(out, "Connected to microVM %s. Type 'exit' (or Ctrl-D) to return to the launcher.\n", s.label)
-	return sshx.Interactive(s.ctx, s.guest, in, out)
+	fmt.Fprintf(out, "Connected to %s. Type 'exit' (or Ctrl-D) to return to the launcher.\n", s.label)
+	return s.run(s.ctx, in, out)
 }

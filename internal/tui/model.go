@@ -14,20 +14,52 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/saumyadip/fc-launcher/internal/api"
 	"github.com/saumyadip/fc-launcher/internal/config"
 	"github.com/saumyadip/fc-launcher/internal/firecracker"
+	"github.com/saumyadip/fc-launcher/internal/servers"
 	"github.com/saumyadip/fc-launcher/internal/sshx"
+	"github.com/saumyadip/fc-launcher/internal/storage"
+	"github.com/saumyadip/fc-launcher/internal/vault"
 )
 
-type state int
+type screen int
 
 const (
-	stateLogin state = iota
-	stateConnecting
-	stateDashboard
-	stateNewVM
-	stateSession
+	scStartup       screen = iota // Official / Self-hosted / Add Server / Local Mode
+	scAccountList                 // saved self-hosted account servers
+	scAddAccount                  // form: name + address
+	scAuthMenu                    // Log in / Register
+	scRegister                    // form
+	scVerify                      // form: registration email code
+	scLogin                       // form
+	scLoginOTP                    // form: login email code
+	scMaster                      // form: local-mode master password
+	scSaved                       // saved SSH servers
+	scServerForm                  // form: add / edit SSH server
+	scChangePw                    // form
+	scFingerprint                 // trust a host key?
+	scBusy                        // spinner while something runs
+	scRemote                      // Main Server / Firecracker
+	scSudo                        // form: sudo password
+	scFirecracker                 // microVM dashboard
+	scNewVM                       // form
+	scSession                     // the terminal belongs to a shell
 )
+
+// accountSession is a signed-in account server session. Everything here is RAM only.
+type accountSession struct {
+	name, url string
+	client    *api.Client
+	email     string
+	key       []byte // vault key
+	keep      bool   // keep signed in while the app runs
+}
+
+type pendingAuth struct {
+	email, password string
+	keep            bool
+}
 
 // Model is the root Bubble Tea model.
 type Model struct {
@@ -35,37 +67,54 @@ type Model struct {
 	cancel context.CancelFunc
 	cfg    config.Config
 	log    *slog.Logger
+	db     *storage.DB
 
-	state         state
+	screen        screen
 	width, height int
 	spinner       spinner.Model
-	errMsg        string // transient notice for the current screen
+	errMsg        string
+	notice        string
+	busyLabel     string
+	busyReturn    screen // where to go if the busy operation fails
 
-	login form
-	newVM form
+	f       form
+	menuSel int
+	confirm string // pending destructive action (id / url / "install"); the next key answers it
 
-	creds  sshx.Credentials
-	client *sshx.Client
-	mgr    *firecracker.Manager
-	limits firecracker.HostLimits
+	accountServers []storage.AccountServer
+	acctSel        int
+	acct           *accountSession // nil in local mode
+	sessions       map[string]*accountSession
+	local          bool
+	svc            *servers.Service
+	key            []byte
+	records        []servers.Record
+	sel            int
+	pending        pendingAuth
+	editing        *servers.Record
+	masterCreate   bool
 
-	vms       []*vmEntry
-	sel       int
-	confirmID string // VM awaiting a destroy confirmation
+	srv          servers.Server // the SSH server we are connected to
+	client       *sshx.Client
+	mgr          *firecracker.Manager
+	sudoPrompted bool
+	remoteSel    int
+	hostKey      *sshx.HostKeyError
+	hostKeySrv   servers.Server
+
+	limits      firecracker.HostLimits
+	status      firecracker.Status
+	statusKnown bool
+	templates   []firecracker.Template
+	vms         []*vmEntry
+	fsel        int
 }
 
 // New builds the initial model.
-func New(ctx context.Context, cfg config.Config, log *slog.Logger) *Model {
+func New(ctx context.Context, cfg config.Config, log *slog.Logger, db *storage.DB) *Model {
 	ctx, cancel := context.WithCancel(ctx)
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(styleAccent))
-	return &Model{
-		ctx: ctx, cancel: cancel, cfg: cfg, log: log, spinner: sp,
-		login: newForm([]field{
-			{label: "Username", placeholder: "ubuntu"},
-			{label: "Server IP address or hostname", placeholder: "192.168.122.10  or  ec2-3-81-87-140.compute-1.amazonaws.com"},
-			{label: "Password or .pem key file path", placeholder: "password, or ~/for-firecracker.pem", password: true},
-		}),
-	}
+	return &Model{ctx: ctx, cancel: cancel, cfg: cfg, log: log, db: db, spinner: sp, sessions: map[string]*accountSession{}}
 }
 
 // Init implements tea.Model.
@@ -77,7 +126,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
-
 	case spinner.TickMsg:
 		if !m.busy() {
 			return m, nil // let the tick loop die while idle
@@ -85,131 +133,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
-
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			return m, m.shutdown()
 		}
-
-	case connectedMsg:
-		m.client, m.mgr, m.limits, m.vms = msg.client, msg.mgr, msg.limits, msg.vms
-		m.sel, m.errMsg = 0, ""
-		m.state = stateDashboard
-		return m, nil
-
-	case connectFailedMsg:
-		m.log.Warn("connect failed", "err", msg.err)
-		m.state = stateLogin
-		m.errMsg = msg.err.Error()
-		m.login.inputs[2].SetValue("")
-		return m, m.login.setFocus(2)
-
-	case limitsMsg:
-		if m.state != stateDashboard {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			return m, nil
-		}
-		m.limits = msg.limits
-		m.openNewVMForm()
-		return m, textinput.Blink
-
-	case keysReadyMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			return m, nil
-		}
-		e.keys = msg.keys
-		e.label = "creating microVM on the host (disk, key, network, boot)…"
-		return m, m.provisionCmd(e)
-
-	case provisionedMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			return m, nil
-		}
-		e.vm = msg.vm
-		e.label = "waiting for the microVM's SSH…"
-		return m, m.dialGuestCmd(e, false, m.cfg.BootTimeout)
-
-	case guestReadyMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			_ = msg.guest.Close()
-			return m, nil
-		}
-		e.guest, e.working, e.err = msg.guest, false, ""
-		if e.state == vmCreating {
-			e.state = vmRunning
-		}
-		if msg.open {
-			m.state = stateSession
-			return m, m.openShell(e)
-		}
-		return m, nil
-
-	case guestFailedMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			return m, nil
-		}
-		m.log.Warn("guest connect failed", "id", e.id, "err", msg.err)
-		e.working = false
-		e.err = msg.err.Error()
-		if e.state == vmCreating {
-			e.state = vmFailed // the VM exists but never became reachable; it can be destroyed
-		}
-		return m, nil
-
-	case stepFailedMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			return m, nil
-		}
-		m.log.Error("create step failed", "id", e.id, "err", msg.err)
-		e.state, e.err = vmFailed, msg.err.Error()
-		if e.vm == nil && e.keys != nil { // nothing was created remotely; drop the unused key
-			_ = os.RemoveAll(m.keyDir(e.id))
-			e.keys = nil
-		}
-		return m, nil
-
-	case sessionEndedMsg:
-		m.state = stateDashboard
-		if e := m.entry(msg.id); e != nil && msg.err != nil {
-			e.err = "session error: " + msg.err.Error()
-			e.closeGuest() // probably a dead connection; the next enter reconnects
-		}
-		return m, nil
-
-	case destroyedMsg:
-		e := m.entry(msg.id)
-		if e == nil {
-			return m, nil
-		}
-		if msg.err != nil {
-			e.state, e.err = vmFailed, msg.err.Error()
-			return m, nil
-		}
-		m.removeEntry(msg.id)
-		return m, nil
 	}
-
-	switch m.state {
-	case stateLogin:
-		return m.updateLogin(msg)
-	case stateDashboard:
-		return m.updateDashboard(msg)
-	case stateNewVM:
-		return m.updateNewVM(msg)
+	if cmd, ok := m.handleAsync(msg); ok {
+		return m, cmd
 	}
-	return m, nil
+	return m.handleKey(msg)
 }
 
 func (m *Model) busy() bool {
-	if m.state == stateConnecting {
+	if m.screen == scBusy {
 		return true
 	}
 	for _, e := range m.vms {
@@ -218,6 +154,354 @@ func (m *Model) busy() bool {
 		}
 	}
 	return false
+}
+
+// goBusy shows a spinner; ret is where a failure returns to.
+func (m *Model) goBusy(label string, ret screen) tea.Cmd {
+	m.screen, m.busyLabel, m.busyReturn = scBusy, label, ret
+	m.errMsg, m.notice = "", ""
+	return m.spinner.Tick
+}
+
+func (m *Model) fail(ret screen, err error) {
+	m.screen, m.errMsg, m.notice = ret, err.Error(), ""
+}
+
+// shutdown cancels work, closes connections, signs out of every account
+// session and wipes keys from memory. Running microVMs are left running.
+func (m *Model) shutdown() tea.Cmd {
+	m.cancel()
+	for _, e := range m.vms {
+		e.closeGuest()
+	}
+	if m.client != nil {
+		_ = m.client.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	all := map[string]*accountSession{}
+	for u, s := range m.sessions {
+		all[u] = s
+	}
+	if m.acct != nil {
+		all[m.acct.url] = m.acct
+	}
+	for _, s := range all {
+		_ = s.client.Logout(ctx)
+		vault.Zero(s.key)
+	}
+	vault.Zero(m.key)
+	return tea.Quit
+}
+
+// ---- asynchronous results ---------------------------------------------------
+
+func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
+	switch msg := msg.(type) {
+	case accountServersMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			return nil, true
+		}
+		m.accountServers = msg.list
+		m.acctSel = min(m.acctSel, max(len(msg.list)-1, 0))
+		return nil, true
+
+	case accountServerSavedMsg:
+		if msg.err != nil {
+			m.fail(m.busyReturn, msg.err)
+			return nil, true
+		}
+		m.screen = scAccountList
+		return m.accountServersCmd(), true
+
+	case registerDoneMsg:
+		if msg.err != nil {
+			m.fail(scRegister, msg.err)
+			return nil, true
+		}
+		m.openForm(scVerify, []field{{label: "Email code"}})
+		m.notice = "We emailed a verification code to " + m.pending.email + "."
+		return textinput.Blink, true
+
+	case resendDoneMsg:
+		if msg.err != nil {
+			m.fail(scVerify, msg.err)
+			return nil, true
+		}
+		m.screen, m.notice = scVerify, "Sent a new code."
+		return nil, true
+
+	case verifyDoneMsg:
+		if msg.err != nil {
+			m.fail(scVerify, msg.err)
+			return nil, true
+		}
+		email := m.pending.email
+		m.pending = pendingAuth{}
+		m.openLogin(email)
+		m.notice = "Email verified. You can log in now."
+		return textinput.Blink, true
+
+	case loginPasswordDoneMsg:
+		if msg.err != nil {
+			m.fail(scLogin, msg.err)
+			return nil, true
+		}
+		m.openForm(scLoginOTP, []field{{label: "Email code"}})
+		m.notice = "Enter the login code we emailed to " + m.pending.email + "."
+		return textinput.Blink, true
+
+	case localVaultMsg:
+		if msg.err != nil {
+			m.fail(scStartup, msg.err)
+			return nil, true
+		}
+		m.masterCreate = !msg.exists
+		if msg.exists {
+			m.openForm(scMaster, []field{{label: "Master password", password: true}})
+		} else {
+			m.openForm(scMaster, []field{
+				{label: "Create a master password (protects your saved SSH credentials)", password: true},
+				{label: "Confirm master password", password: true},
+			})
+			m.notice = "There is no way to recover this password if you forget it."
+		}
+		return textinput.Blink, true
+
+	case unlockedMsg:
+		return m.onUnlocked(msg), true
+
+	case recordsMsg:
+		if msg.err != nil {
+			m.fail(m.busyReturn, msg.err)
+			return nil, true
+		}
+		m.records, m.screen, m.notice = msg.records, scSaved, msg.notice
+		m.sel = min(m.sel, max(len(m.records)-1, 0))
+		return nil, true
+
+	case passwordChangedMsg:
+		if msg.err != nil {
+			m.fail(scChangePw, msg.err)
+			return nil, true
+		}
+		m.screen, m.notice = scSaved, "Password changed."
+		return nil, true
+
+	case logoutDoneMsg:
+		return nil, true
+
+	case sshConnectedMsg:
+		m.client, m.srv, m.remoteSel = msg.client, msg.srv, 0
+		if msg.updated != nil {
+			for i, r := range m.records {
+				if r.ID == msg.updated.ID {
+					m.records[i] = *msg.updated
+				}
+			}
+		}
+		m.screen = scRemote
+		return nil, true
+
+	case sshFailedMsg:
+		m.fail(scSaved, msg.err)
+		return nil, true
+
+	case hostKeyMsg:
+		m.hostKey, m.hostKeySrv, m.screen = msg.err, msg.srv, scFingerprint
+		return nil, true
+
+	case fcSudoMsg:
+		m.openForm(scSudo, []field{{label: "sudo password for " + m.srv.Username, password: true}})
+		if m.sudoPrompted {
+			m.errMsg = "sudo rejected that password."
+		}
+		m.sudoPrompted = true
+		return textinput.Blink, true
+
+	case fcFailedMsg:
+		m.fail(scRemote, msg.err)
+		return nil, true
+
+	case fcReadyMsg:
+		m.limits, m.status, m.templates, m.vms = msg.limits, msg.status, msg.templates, msg.vms
+		m.statusKnown, m.fsel, m.screen = true, 0, scFirecracker
+		return nil, true
+
+	case fcRefreshMsg:
+		m.screen = scFirecracker
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			return nil, true
+		}
+		m.limits, m.status, m.templates, m.statusKnown = msg.limits, msg.status, msg.templates, true
+		if msg.openForm {
+			if len(m.templates) == 0 {
+				m.errMsg = "No OS template on the server yet. Press i to install one."
+				return nil, true
+			}
+			m.openNewVMForm()
+			return textinput.Blink, true
+		}
+		return nil, true
+
+	case installDoneMsg:
+		m.screen = scFirecracker
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+		} else {
+			m.notice = "Installation finished."
+		}
+		return m.fcRefreshCmd(false), true
+
+	case keysReadyMsg:
+		if e := m.entry(msg.id); e != nil {
+			e.keys = msg.keys
+			e.label = "building the disk and starting the microVM…"
+			return m.provisionCmd(e), true
+		}
+		return nil, true
+
+	case provisionedMsg:
+		if e := m.entry(msg.id); e != nil {
+			e.vm = msg.vm
+			e.label = "waiting for the microVM's SSH…"
+			return m.dialGuestCmd(e, false, m.cfg.BootTimeout), true
+		}
+		return nil, true
+
+	case guestReadyMsg:
+		e := m.entry(msg.id)
+		if e == nil {
+			_ = msg.guest.Close()
+			return nil, true
+		}
+		e.guest, e.working, e.err = msg.guest, false, ""
+		if e.state == vmCreating || e.state == vmStarting {
+			e.state = vmRunning
+		}
+		if msg.open {
+			m.screen = scSession
+			return m.openShell(e), true
+		}
+		return nil, true
+
+	case guestFailedMsg:
+		if e := m.entry(msg.id); e != nil {
+			m.log.Warn("guest connect failed", "id", e.id, "err", msg.err)
+			e.working, e.err = false, msg.err.Error()
+			if e.state == vmCreating || e.state == vmStarting {
+				e.state = vmFailed // exists but never became reachable; it can be destroyed
+			}
+		}
+		return nil, true
+
+	case stepFailedMsg:
+		if e := m.entry(msg.id); e != nil {
+			m.log.Error("create step failed", "id", e.id, "err", msg.err)
+			e.state, e.err = vmFailed, msg.err.Error()
+			if e.vm == nil && e.keys != nil { // nothing was created remotely; drop the unused key
+				_ = os.RemoveAll(m.keyDir(e.id))
+				e.keys = nil
+			}
+		}
+		return nil, true
+
+	case controlDoneMsg:
+		e := m.entry(msg.id)
+		if e == nil {
+			return nil, true
+		}
+		if msg.err != nil {
+			e.state, e.err = vmFailed, msg.err.Error()
+			return nil, true
+		}
+		if msg.action == "stop" {
+			e.state, e.err = vmStopped, ""
+			return nil, true
+		}
+		e.label = "waiting for the microVM's SSH…"
+		return m.dialGuestCmd(e, false, m.cfg.BootTimeout), true
+
+	case sessionEndedMsg:
+		if msg.id == "" { // the host's own shell
+			m.screen = scRemote
+			if msg.err != nil {
+				m.errMsg = "Session error: " + msg.err.Error()
+			}
+			return nil, true
+		}
+		m.screen = scFirecracker
+		if e := m.entry(msg.id); e != nil && msg.err != nil {
+			e.err = "session error: " + msg.err.Error()
+			e.closeGuest() // probably a dead connection; the next enter reconnects
+		}
+		return nil, true
+
+	case destroyedMsg:
+		e := m.entry(msg.id)
+		if e == nil {
+			return nil, true
+		}
+		if msg.err != nil {
+			e.state, e.err = vmFailed, msg.err.Error()
+			return nil, true
+		}
+		m.removeEntry(msg.id)
+		return nil, true
+	}
+	return nil, false
+}
+
+// onUnlocked finishes login / local unlock.
+func (m *Model) onUnlocked(msg unlockedMsg) tea.Cmd {
+	if msg.err != nil {
+		switch {
+		case msg.stage == "otp":
+			m.fail(scLoginOTP, msg.err)
+		case m.acct != nil && m.pending.email != "": // a fresh login failed after the code step
+			m.openLogin(m.pending.email)
+			m.errMsg = msg.err.Error()
+			return textinput.Blink
+		case m.acct != nil: // resuming a retained session failed: it expired
+			delete(m.sessions, m.acct.url)
+			vault.Zero(m.acct.key)
+			m.acct = nil
+			m.fail(scStartup, msg.err)
+		default:
+			m.fail(scMaster, msg.err)
+		}
+		return nil
+	}
+	m.key, m.svc, m.records, m.sel = msg.key, msg.svc, msg.records, 0
+	if m.acct != nil {
+		m.acct.key = msg.key
+		if m.pending.email != "" {
+			m.acct.email, m.acct.keep = m.pending.email, m.pending.keep
+		}
+	}
+	m.pending = pendingAuth{} // forget the typed password
+	m.screen, m.errMsg, m.notice = scSaved, "", ""
+	return nil
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+func (m *Model) openForm(sc screen, fields []field) {
+	m.f = newForm(fields)
+	m.screen, m.errMsg = sc, ""
+}
+
+func (m *Model) openLogin(email string) {
+	m.openForm(scLogin, []field{
+		{label: "Email", value: email},
+		{label: "Password", password: true},
+		{label: "Keep me signed in while the app is open (←/→)", choices: []string{"no", "yes"}},
+	})
+	if email != "" {
+		m.f.setFocus(1)
+	}
 }
 
 func (m *Model) entry(id string) *vmEntry {
@@ -230,10 +514,10 @@ func (m *Model) entry(id string) *vmEntry {
 }
 
 func (m *Model) selected() *vmEntry {
-	if m.sel < 0 || m.sel >= len(m.vms) {
+	if m.fsel < 0 || m.fsel >= len(m.vms) {
 		return nil
 	}
-	return m.vms[m.sel]
+	return m.vms[m.fsel]
 }
 
 func (m *Model) removeEntry(id string) {
@@ -244,92 +528,588 @@ func (m *Model) removeEntry(id string) {
 			break
 		}
 	}
-	if m.sel >= len(m.vms) {
-		m.sel = max(len(m.vms)-1, 0)
+	if m.fsel >= len(m.vms) {
+		m.fsel = max(len(m.vms)-1, 0)
 	}
 }
 
-// shutdown cancels in-flight work, closes connections and quits. Running
-// microVMs are left running; they are rediscovered on the next login.
-func (m *Model) shutdown() tea.Cmd {
-	m.cancel()
+func (m *Model) hostLabel() string { return m.srv.Username + "@" + m.srv.Host }
+
+// moveSel applies up/down keys to a selection index over n items.
+func moveSel(key string, sel *int, n int) {
+	switch key {
+	case "up", "k":
+		if *sel > 0 {
+			*sel--
+		}
+	case "down", "j":
+		if *sel < n-1 {
+			*sel++
+		}
+	}
+}
+
+// leaveSession returns to the startup menu, signing out unless the user chose
+// to stay signed in, and wipes the vault key unless the session is retained.
+func (m *Model) leaveSession() tea.Cmd {
+	var cmd tea.Cmd
+	if m.acct != nil {
+		if m.acct.keep {
+			m.sessions[m.acct.url] = m.acct
+		} else {
+			cmd = m.logoutCmd(m.acct)
+			vault.Zero(m.acct.key)
+		}
+	} else {
+		vault.Zero(m.key)
+	}
+	m.acct, m.svc, m.key, m.records, m.local = nil, nil, nil, nil, false
+	m.screen, m.errMsg, m.notice = scStartup, "", ""
+	return cmd
+}
+
+// logout always signs out of the current account, even if it was retained.
+func (m *Model) logout() tea.Cmd {
+	if m.acct == nil {
+		return m.leaveSession()
+	}
+	m.acct.keep = false
+	delete(m.sessions, m.acct.url)
+	return m.leaveSession()
+}
+
+// ---- key handling -----------------------------------------------------------
+
+func (m *Model) handleKey(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch m.screen {
+	case scStartup:
+		return m.keysStartup(msg)
+	case scAccountList:
+		return m.keysAccountList(msg)
+	case scAuthMenu:
+		return m.keysAuthMenu(msg)
+	case scSaved:
+		return m.keysSaved(msg)
+	case scFingerprint:
+		return m.keysFingerprint(msg)
+	case scRemote:
+		return m.keysRemote(msg)
+	case scFirecracker:
+		return m.keysFirecracker(msg)
+	case scAddAccount, scRegister, scVerify, scLogin, scLoginOTP, scMaster, scServerForm, scChangePw, scSudo, scNewVM:
+		return m.keysForm(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) keysForm(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, m.f.update(msg)
+	}
+	switch k.String() {
+	case "tab", "down":
+		return m, m.f.next()
+	case "shift+tab", "up":
+		return m, m.f.prev()
+	case "esc":
+		return m.formBack()
+	case "ctrl+r":
+		if m.screen == scVerify {
+			return m, tea.Batch(m.goBusy("Sending a new code…", scVerify), m.resendCmd(m.pending.email))
+		}
+	case "enter":
+		if !m.f.onLast() {
+			return m, m.f.next()
+		}
+		return m.submitForm()
+	}
+	cmd := m.f.update(msg)
+	if m.screen == scServerForm {
+		m.syncSecretEcho()
+	}
+	return m, cmd
+}
+
+func (m *Model) formBack() (tea.Model, tea.Cmd) {
+	m.errMsg, m.notice = "", ""
+	switch m.screen {
+	case scAddAccount:
+		m.screen = scStartup
+	case scRegister, scLogin, scVerify:
+		m.pending = pendingAuth{}
+		m.screen = scAuthMenu
+	case scLoginOTP:
+		m.openLogin(m.pending.email)
+		return m, textinput.Blink
+	case scMaster:
+		m.screen = scStartup
+	case scServerForm, scChangePw:
+		m.screen = scSaved
+	case scSudo:
+		m.screen = scRemote
+	case scNewVM:
+		m.screen = scFirecracker
+	}
+	return m, nil
+}
+
+func (m *Model) submitForm() (tea.Model, tea.Cmd) {
+	switch m.screen {
+	case scAddAccount:
+		return m.submitAddAccount()
+	case scRegister:
+		return m.submitRegister()
+	case scVerify:
+		code := m.f.text(0)
+		if code == "" {
+			m.errMsg = "Enter the code from the email."
+			return m, nil
+		}
+		return m, tea.Batch(m.goBusy("Verifying…", scVerify), m.verifyCmd(m.pending.email, code))
+	case scLogin:
+		return m.submitLogin()
+	case scLoginOTP:
+		code := m.f.text(0)
+		if code == "" {
+			m.errMsg = "Enter the code from the email."
+			return m, nil
+		}
+		return m, tea.Batch(m.goBusy("Signing in and unlocking your vault…", scLoginOTP), m.loginFinishCmd(code))
+	case scMaster:
+		return m.submitMaster()
+	case scServerForm:
+		return m.submitServerForm()
+	case scChangePw:
+		return m.submitChangePw()
+	case scSudo:
+		m.mgr.SetSudoPassword(m.f.value(0))
+		return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
+	case scNewVM:
+		return m.submitNewVM()
+	}
+	return m, nil
+}
+
+// ---- startup / account servers ----------------------------------------------
+
+var startupItems = []string{"Official Server", "Self-hosted Servers", "Add Server", "Local Mode"}
+
+func (m *Model) keysStartup(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	m.errMsg = ""
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.menuSel, len(startupItems))
+	case "1", "2", "3", "4":
+		return m.startupChoose(int(s[0] - '1'))
+	case "enter":
+		return m.startupChoose(m.menuSel)
+	case "q", "esc":
+		return m, m.shutdown()
+	}
+	return m, nil
+}
+
+func (m *Model) startupChoose(i int) (tea.Model, tea.Cmd) {
+	switch i {
+	case 0:
+		return m.openAccount("Official Server", m.cfg.OfficialServerURL)
+	case 1:
+		m.screen, m.acctSel = scAccountList, 0
+		return m, m.accountServersCmd()
+	case 2:
+		m.openForm(scAddAccount, []field{
+			{label: "Name", placeholder: "my account server"},
+			{label: "IP address or URL", placeholder: "accounts.example.com   or   203.0.113.5:3000"},
+		})
+		return m, textinput.Blink
+	default:
+		m.local = true
+		return m, tea.Batch(m.goBusy("Opening the local vault…", scStartup), m.localVaultCmd())
+	}
+}
+
+func (m *Model) openAccount(name, url string) (tea.Model, tea.Cmd) {
+	if s := m.sessions[url]; s != nil { // signed in earlier in this app run
+		m.acct = s
+		return m, tea.Batch(m.goBusy("Loading your servers…", scStartup), m.resumeCmd(s))
+	}
+	c, err := api.New(url)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.acct = &accountSession{name: name, url: url, client: c}
+	m.screen, m.menuSel, m.errMsg = scAuthMenu, 0, ""
+	return m, nil
+}
+
+func (m *Model) keysAccountList(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	if m.confirm != "" {
+		url := m.confirm
+		m.confirm = ""
+		if k.String() == "y" {
+			return m, tea.Batch(m.goBusy("Removing…", scAccountList), m.deleteAccountServerCmd(url))
+		}
+		return m, nil
+	}
+	m.errMsg, m.notice = "", ""
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.acctSel, len(m.accountServers))
+	case "enter":
+		if m.acctSel < len(m.accountServers) {
+			a := m.accountServers[m.acctSel]
+			return m.openAccount(a.Name, a.URL)
+		}
+	case "d":
+		if m.acctSel < len(m.accountServers) {
+			m.confirm = m.accountServers[m.acctSel].URL
+		}
+	case "esc", "q":
+		m.screen = scStartup
+	}
+	return m, nil
+}
+
+func (m *Model) submitAddAccount() (tea.Model, tea.Cmd) {
+	name := m.f.text(0)
+	if name == "" {
+		m.errMsg = "Give the server a name."
+		return m, nil
+	}
+	url, err := api.NormalizeURL(m.f.text(1))
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	return m, tea.Batch(m.goBusy("Saving…", scAddAccount), m.addAccountServerCmd(name, url))
+}
+
+// ---- account auth -------------------------------------------------------------
+
+var authItems = []string{"Log in", "Register", "Back"}
+
+func (m *Model) keysAuthMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	choose := func(i int) (tea.Model, tea.Cmd) {
+		switch i {
+		case 0:
+			m.openLogin("")
+		case 1:
+			m.openForm(scRegister, []field{
+				{label: "Email"},
+				{label: "Password (at least 10 characters)", password: true},
+				{label: "Confirm password", password: true},
+			})
+		default:
+			m.acct, m.screen = nil, scStartup
+			return m, nil
+		}
+		return m, textinput.Blink
+	}
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.menuSel, len(authItems))
+	case "1", "2", "3":
+		return choose(int(s[0] - '1'))
+	case "enter":
+		return choose(m.menuSel)
+	case "esc", "q":
+		m.acct, m.screen = nil, scStartup
+	}
+	return m, nil
+}
+
+func validEmail(s string) bool {
+	at := strings.IndexByte(s, '@')
+	return at > 0 && strings.Contains(s[at:], ".") && !strings.ContainsAny(s, " ")
+}
+
+func (m *Model) submitRegister() (tea.Model, tea.Cmd) {
+	email, pw := m.f.text(0), m.f.value(1)
+	switch {
+	case !validEmail(email):
+		m.errMsg = "Enter a valid email address."
+	case len(pw) < 10:
+		m.errMsg = "The password must be at least 10 characters."
+	case pw != m.f.value(2):
+		m.errMsg = "The passwords do not match."
+	default:
+		m.pending = pendingAuth{email: email, password: pw}
+		return m, tea.Batch(m.goBusy("Creating your account…", scRegister), m.registerCmd(email, pw))
+	}
+	return m, nil
+}
+
+func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
+	email, pw := m.f.text(0), m.f.value(1)
+	if !validEmail(email) || pw == "" {
+		m.errMsg = "Enter your email and password."
+		return m, nil
+	}
+	m.pending = pendingAuth{email: email, password: pw, keep: m.f.value(2) == "yes"}
+	return m, tea.Batch(m.goBusy("Checking your password…", scLogin), m.loginPasswordCmd(email, pw))
+}
+
+func (m *Model) submitMaster() (tea.Model, tea.Cmd) {
+	pw := m.f.value(0)
+	if pw == "" {
+		m.errMsg = "Enter the master password."
+		return m, nil
+	}
+	if m.masterCreate {
+		if len(pw) < 10 {
+			m.errMsg = "The master password must be at least 10 characters."
+			return m, nil
+		}
+		if pw != m.f.value(1) {
+			m.errMsg = "The passwords do not match."
+			return m, nil
+		}
+	}
+	return m, tea.Batch(m.goBusy("Unlocking…", scMaster), m.localUnlockCmd(pw, m.masterCreate))
+}
+
+func (m *Model) submitChangePw() (tea.Model, tea.Cmd) {
+	cur, next := m.f.value(0), m.f.value(1)
+	switch {
+	case cur == "":
+		m.errMsg = "Enter your current password."
+	case len(next) < 10:
+		m.errMsg = "The new password must be at least 10 characters."
+	case next != m.f.value(2):
+		m.errMsg = "The new passwords do not match."
+	default:
+		return m, tea.Batch(m.goBusy("Re-encrypting your vault…", scChangePw), m.changePasswordCmd(cur, next))
+	}
+	return m, nil
+}
+
+// ---- saved SSH servers --------------------------------------------------------
+
+func (m *Model) keysSaved(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	if m.confirm != "" {
+		id := m.confirm
+		m.confirm = ""
+		if k.String() == "y" {
+			return m, tea.Batch(m.goBusy("Deleting…", scSaved), m.deleteServerCmd(id))
+		}
+		return m, nil
+	}
+	m.errMsg, m.notice = "", ""
+	var rec *servers.Record
+	if m.sel < len(m.records) {
+		rec = &m.records[m.sel]
+	}
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.sel, len(m.records))
+	case "enter":
+		if rec != nil {
+			return m, tea.Batch(m.goBusy("Connecting to "+rec.Name+"…", scSaved), m.sshConnectCmd(*rec, ""))
+		}
+	case "n":
+		m.openServerForm(nil)
+		return m, textinput.Blink
+	case "e":
+		if rec != nil {
+			r := *rec
+			m.openServerForm(&r)
+			return m, textinput.Blink
+		}
+	case "d":
+		if rec != nil {
+			m.confirm = rec.ID
+		}
+	case "p":
+		m.openForm(scChangePw, []field{
+			{label: "Current password", password: true},
+			{label: "New password (at least 10 characters)", password: true},
+			{label: "Confirm new password", password: true},
+		})
+		return m, textinput.Blink
+	case "l":
+		if m.acct != nil {
+			return m, m.logout()
+		}
+	case "esc", "q":
+		return m, m.leaveSession()
+	}
+	return m, nil
+}
+
+func (m *Model) openServerForm(rec *servers.Record) {
+	f := []field{
+		{label: "Name"},
+		{label: "Host (IP address or hostname)"},
+		{label: "SSH port", value: "22"},
+		{label: "Username"},
+		{label: "Authentication (←/→)", choices: []string{"password", "key"}},
+		{label: "Password, or path to the private key file", password: true},
+		{label: "Host fingerprint (blank = confirm on first connect)", placeholder: "SHA256:..."},
+	}
+	if rec != nil {
+		f[0].value, f[1].value, f[2].value, f[3].value = rec.Name, rec.Host, strconv.Itoa(rec.Port), rec.Username
+		f[4].value, f[6].value = string(rec.Auth), rec.Fingerprint
+		f[5].placeholder = "leave blank to keep the saved secret"
+	}
+	m.openForm(scServerForm, f)
+	m.editing = rec
+	m.syncSecretEcho()
+}
+
+// syncSecretEcho masks the secret field for passwords but shows key-file paths.
+func (m *Model) syncSecretEcho() {
+	if m.f.value(4) == "key" {
+		m.f.inputs[5].EchoMode = textinput.EchoNormal
+	} else {
+		m.f.inputs[5].EchoMode = textinput.EchoPassword
+	}
+}
+
+func (m *Model) submitServerForm() (tea.Model, tea.Cmd) {
+	port, err := strconv.Atoi(m.f.text(2))
+	if err != nil {
+		m.errMsg = "The port must be a number."
+		return m, nil
+	}
+	auth := servers.AuthMethod(m.f.text(4))
+	rec := servers.Record{
+		Name: m.f.text(0), Host: m.f.text(1), Port: port, Username: m.f.text(3),
+		Auth: auth, Fingerprint: m.f.text(6),
+	}
+	secret := m.f.value(5)
+	if m.editing != nil {
+		rec.ID, rec.SecretEnc = m.editing.ID, m.editing.SecretEnc
+		if m.editing.Auth != auth && secret == "" {
+			m.errMsg = "Enter the new " + string(auth) + " when you change the authentication method."
+			return m, nil
+		}
+	} else if secret == "" {
+		m.errMsg = "A password or private key file is required."
+		return m, nil
+	}
+	if err := servers.Validate(rec); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	if rec.Fingerprint != "" && !strings.HasPrefix(rec.Fingerprint, "SHA256:") {
+		m.errMsg = "The fingerprint must look like SHA256:..."
+		return m, nil
+	}
+	if auth == servers.AuthKey && secret != "" {
+		pem, err := sshx.ReadKeyFile(secret)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		secret = string(pem)
+	}
+	return m, tea.Batch(m.goBusy("Saving…", scServerForm), m.saveServerCmd(servers.Server{Record: rec, Secret: secret}))
+}
+
+func (m *Model) keysFingerprint(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	changed := m.hostKey.Known != ""
+	switch k.String() {
+	case "y":
+		if !changed { // a changed key is never accepted from here
+			return m, tea.Batch(m.goBusy("Connecting…", scSaved), m.sshConnectCmd(m.hostKeySrv.Record, m.hostKey.Fingerprint))
+		}
+	case "n", "esc", "q", "enter":
+		m.screen = scSaved
+	}
+	return m, nil
+}
+
+// ---- remote menu ------------------------------------------------------------
+
+var remoteItems = []string{"Main Server (terminal)", "Firecracker (microVMs)", "Disconnect"}
+
+func (m *Model) keysRemote(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+	choose := func(i int) (tea.Model, tea.Cmd) {
+		m.errMsg = ""
+		switch i {
+		case 0:
+			m.screen = scSession
+			return m, m.openHostShell()
+		case 1:
+			sudoPw := ""
+			if m.srv.Auth == servers.AuthPassword {
+				sudoPw = m.srv.Secret // the common case: the login password is also the sudo password
+			}
+			m.mgr = firecracker.NewManager(m.client, m.cfg, sudoPw, m.log)
+			m.sudoPrompted = false
+			return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
+		default:
+			return m, m.disconnect()
+		}
+	}
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.remoteSel, len(remoteItems))
+	case "1", "2", "3":
+		return choose(int(s[0] - '1'))
+	case "enter":
+		return choose(m.remoteSel)
+	case "esc", "q":
+		return m, m.disconnect()
+	}
+	return m, nil
+}
+
+func (m *Model) disconnect() tea.Cmd {
 	for _, e := range m.vms {
 		e.closeGuest()
 	}
 	if m.client != nil {
 		_ = m.client.Close()
 	}
-	return tea.Quit
+	m.client, m.mgr, m.vms, m.srv = nil, nil, nil, servers.Server{}
+	m.screen, m.errMsg = scSaved, ""
+	return nil
 }
 
-// ---- login ------------------------------------------------------------------
+// ---- firecracker dashboard --------------------------------------------------
 
-func (m *Model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if k, ok := msg.(tea.KeyMsg); ok {
-		switch k.String() {
-		case "tab", "down":
-			return m, m.login.next()
-		case "shift+tab", "up":
-			return m, m.login.prev()
-		case "enter":
-			if !m.login.onLast() {
-				return m, m.login.next()
-			}
-			return m.submitLogin()
-		}
-	}
-	cmd := m.login.update(msg)
-	m.syncSecretEcho()
-	return m, cmd
-}
-
-// syncSecretEcho masks the secret field like a password unless it looks like
-// a key-file path, which is shown in clear so it can be checked.
-func (m *Model) syncSecretEcho() {
-	in := &m.login.inputs[2]
-	if sshx.LooksLikePath(in.Value()) {
-		in.EchoMode = textinput.EchoNormal
-	} else {
-		in.EchoMode = textinput.EchoPassword
-	}
-}
-
-func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
-	user := strings.TrimSpace(m.login.value(0))
-	addr := m.login.value(1)
-	pass := m.login.value(2)
-	if user == "" || strings.TrimSpace(addr) == "" || pass == "" {
-		m.errMsg = "Username, server address and password (or .pem path) are all required."
-		return m, nil
-	}
-	host, port, err := sshx.ParseTarget(addr, m.cfg.DefaultSSHPort)
-	if err != nil {
-		m.errMsg = err.Error()
-		return m, nil
-	}
-	password, keyPath, err := sshx.ParseSecret(pass)
-	if err != nil {
-		m.errMsg = err.Error()
-		return m, nil
-	}
-	m.creds = sshx.Credentials{Host: host, Port: port, User: user, Password: password, KeyPath: keyPath}
-	m.errMsg = ""
-	m.state = stateConnecting
-	return m, tea.Batch(m.spinner.Tick, m.connectCmd(m.creds))
-}
-
-// ---- dashboard --------------------------------------------------------------
-
-func (m *Model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *Model) keysFirecracker(msg tea.Msg) (tea.Model, tea.Cmd) {
 	k, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
 	}
-
-	if m.confirmID != "" { // destroy confirmation: only "y" proceeds
-		id := m.confirmID
-		m.confirmID = ""
-		if e := m.entry(id); k.String() == "y" && e != nil && !e.busy() {
+	if m.confirm != "" {
+		c := m.confirm
+		m.confirm = ""
+		if k.String() != "y" {
+			return m, nil
+		}
+		if c == "install" {
+			return m, tea.Batch(m.goBusy("Installing Firecracker on the server (this can take several minutes)…", scFirecracker), m.installCmd())
+		}
+		if e := m.entry(c); e != nil && !e.busy() {
 			e.state, e.err = vmDestroying, ""
 			e.closeGuest()
 			return m, tea.Batch(m.spinner.Tick, m.destroyCmd(e))
@@ -337,30 +1117,60 @@ func (m *Model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.errMsg = ""
-	switch k.String() {
-	case "up", "k":
-		if m.sel > 0 {
-			m.sel--
-		}
-	case "down", "j":
-		if m.sel < len(m.vms)-1 {
-			m.sel++
-		}
+	m.errMsg, m.notice = "", ""
+	e := m.selected()
+	switch s := k.String(); s {
+	case "up", "k", "down", "j":
+		moveSel(s, &m.fsel, len(m.vms))
 	case "n":
-		return m, m.refreshLimitsCmd()
+		if m.statusKnown {
+			if miss := m.status.Missing(); len(miss) > 0 {
+				m.errMsg = "Cannot create a microVM: missing " + strings.Join(miss, ", ") + "."
+				return m, nil
+			}
+		}
+		return m, tea.Batch(m.goBusy("Reading the server's resources…", scFirecracker), m.fcRefreshCmd(true))
+	case "i":
+		if m.statusKnown && len(m.status.Missing()) == 0 && len(m.templates) > 0 {
+			m.notice = "Firecracker, the kernel and an OS template are already installed."
+			return m, nil
+		}
+		m.confirm = "install"
 	case "enter":
 		return m.enterSelected()
 	case "d":
-		if e := m.selected(); e != nil {
+		if e != nil {
 			if e.busy() {
 				m.errMsg = e.id + " is busy; wait for it to finish."
 			} else {
-				m.confirmID = e.id
+				m.confirm = e.id
 			}
 		}
-	case "q":
-		return m, m.shutdown()
+	case "s":
+		if e != nil && !e.busy() && e.vm != nil && e.keys != nil && (e.state == vmStopped || e.state == vmFailed) {
+			e.state, e.label, e.err = vmStarting, "starting…", ""
+			return m, tea.Batch(m.spinner.Tick, m.controlCmd(e, "start"))
+		}
+		m.errMsg = "Only a stopped microVM that has a local key can be started."
+	case "x":
+		if e != nil && !e.busy() && e.vm != nil && (e.state == vmRunning || e.state == vmNoKey) {
+			e.state, e.label, e.err = vmStopping, "stopping…", ""
+			e.closeGuest()
+			return m, tea.Batch(m.spinner.Tick, m.controlCmd(e, "stop"))
+		}
+		m.errMsg = "Only a running microVM can be stopped."
+	case "r":
+		if e != nil && !e.busy() && e.vm != nil && e.keys != nil && e.state == vmRunning {
+			e.state, e.label, e.err = vmStarting, "restarting…", ""
+			e.closeGuest()
+			return m, tea.Batch(m.spinner.Tick, m.controlCmd(e, "restart"))
+		}
+		m.errMsg = "Only a running microVM can be restarted."
+	case "esc", "q":
+		for _, v := range m.vms {
+			v.closeGuest()
+		}
+		m.vms, m.screen = nil, scRemote
 	}
 	return m, nil
 }
@@ -378,56 +1188,51 @@ func (m *Model) enterSelected() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if e.guest != nil {
-		m.state = stateSession
+		m.screen = scSession
 		return m, m.openShell(e)
 	}
-	e.working, e.label, e.err = true, "reconnecting through the host…", ""
+	e.working, e.label, e.err = true, "reconnecting…", ""
 	return m, tea.Batch(m.spinner.Tick, m.dialGuestCmd(e, true, 15*time.Second))
 }
 
-// ---- new microVM form -------------------------------------------------------
+func (m *Model) templateByName(name string) (firecracker.Template, bool) {
+	for _, t := range m.templates {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return firecracker.Template{}, false
+}
 
 func (m *Model) openNewVMForm() {
-	m.errMsg = ""
-	m.state = stateNewVM
-	m.newVM = newForm([]field{
+	names := make([]string, len(m.templates))
+	for i, t := range m.templates {
+		names[i] = t.Name
+	}
+	minDisk := max(firecracker.MinDiskMiB, m.templates[0].MinDiskMiB)
+	// Any disk size from the template's minimum up works: the disk is built at the size you enter.
+	defDisk := min(max(2048, minDisk), max(m.limits.DiskMiB, minDisk))
+	m.openForm(scNewVM, []field{
+		{label: "OS template (←/→)", choices: names},
 		{label: fmt.Sprintf("RAM in MiB   (max %d)", m.limits.MemMiB), value: strconv.Itoa(min(512, m.limits.MemMiB))},
-		{label: fmt.Sprintf("Disk in MiB  (max %d)", m.limits.DiskMiB), value: strconv.Itoa(min(2048, m.limits.DiskMiB))},
+		{label: fmt.Sprintf("Disk in MiB  (max %d)", m.limits.DiskMiB), value: strconv.Itoa(defDisk)},
 		{label: fmt.Sprintf("CPU cores    (max %d)", min(m.limits.CPUs, firecracker.MaxVCPUs)), value: strconv.Itoa(min(1, m.limits.CPUs))},
 	})
 }
 
-func (m *Model) updateNewVM(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if k, ok := msg.(tea.KeyMsg); ok {
-		switch k.String() {
-		case "tab", "down":
-			return m, m.newVM.next()
-		case "shift+tab", "up":
-			return m, m.newVM.prev()
-		case "esc":
-			m.errMsg = ""
-			m.state = stateDashboard
-			return m, nil
-		case "enter":
-			if !m.newVM.onLast() {
-				return m, m.newVM.next()
-			}
-			return m.submitNewVM()
-		}
-	}
-	return m, m.newVM.update(msg)
-}
-
 func (m *Model) submitNewVM() (tea.Model, tea.Cmd) {
-	ram, e1 := strconv.Atoi(strings.TrimSpace(m.newVM.value(0)))
-	disk, e2 := strconv.Atoi(strings.TrimSpace(m.newVM.value(1)))
-	cpu, e3 := strconv.Atoi(strings.TrimSpace(m.newVM.value(2)))
-	if e1 != nil || e2 != nil || e3 != nil {
+	tpl, ok := m.templateByName(m.f.value(0))
+	ram, e1 := strconv.Atoi(m.f.text(1))
+	disk, e2 := strconv.Atoi(m.f.text(2))
+	cpu, e3 := strconv.Atoi(m.f.text(3))
+	if !ok || e1 != nil || e2 != nil || e3 != nil {
 		m.errMsg = "RAM, disk and CPU cores must be whole numbers."
 		return m, nil
 	}
-	spec := firecracker.Spec{VCPUs: cpu, MemMiB: ram, DiskMiB: disk}
-	if err := spec.Validate(m.limits); err != nil {
+	spec := firecracker.Spec{VCPUs: cpu, MemMiB: ram, DiskMiB: disk, Template: tpl.Name}
+	limits := m.limits
+	limits.MinDiskMiB = tpl.MinDiskMiB
+	if err := spec.Validate(limits); err != nil {
 		m.errMsg = err.Error()
 		return m, nil
 	}
@@ -438,8 +1243,7 @@ func (m *Model) submitNewVM() (tea.Model, tea.Cmd) {
 	}
 	e := &vmEntry{id: id, spec: spec, state: vmCreating, label: "generating SSH key pair…"}
 	m.vms = append(m.vms, e)
-	m.sel = len(m.vms) - 1
-	m.errMsg = ""
-	m.state = stateDashboard
+	m.fsel = len(m.vms) - 1
+	m.screen, m.errMsg = scFirecracker, ""
 	return m, tea.Batch(m.spinner.Tick, m.keygenCmd(e))
 }

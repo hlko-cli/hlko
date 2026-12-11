@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,11 @@ var provisionScript []byte
 
 //go:embed scripts/destroy.sh
 var destroyScript []byte
+
+//go:embed scripts/control.sh
+var controlScript []byte
+
+var templatePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,60}$`)
 
 // Remote is the subset of sshx.Client the manager needs (also eases testing).
 type Remote interface {
@@ -45,27 +52,90 @@ func NewManager(r Remote, cfg config.Config, sudoPassword string, log *slog.Logg
 	return &Manager{remote: r, cfg: cfg, sudoPassword: sudoPassword, log: log}
 }
 
-// Limits queries the host's CPU count, available RAM and free disk space.
+// Limits queries the host's CPU count, available RAM, free disk space and the
+// smallest disk the base root filesystem fits on.
 func (m *Manager) Limits(ctx context.Context) (HostLimits, error) {
 	cmd := fmt.Sprintf(
 		`nproc; awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo; `+
-			`d=%s; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df -Pm "$d" | awk 'NR==2{print $4}'`,
+			`d=%[1]s; while [ ! -d "$d" ]; do d=$(dirname "$d"); done; df -Pm "$d" | awk 'NR==2{print $4}'; `+
+			`if [ -f %[1]s/rootfs.min-mib ]; then cat %[1]s/rootfs.min-mib; `+
+			`elif [ -d %[1]s/rootfs.d ]; then echo $(( $(du -sm %[1]s/rootfs.d | cut -f1) * 115 / 100 + 96 )); `+
+			`elif [ -f %[1]s/rootfs.ext4 ]; then echo $(( ($(stat -c %%s %[1]s/rootfs.ext4) + 1048575) / 1048576 )); `+
+			`else echo 0; fi`,
 		shQuote(m.cfg.BaseDir))
 	out, err := m.remote.Run(ctx, cmd, nil)
 	if err != nil {
 		return HostLimits{}, fmt.Errorf("query host resources: %w", err)
 	}
 	f := strings.Fields(out)
-	if len(f) != 3 {
+	if len(f) != 4 {
 		return HostLimits{}, fmt.Errorf("unexpected resource output: %q", out)
 	}
-	var n [3]int
+	var n [4]int
 	for i := range n {
 		if n[i], err = strconv.Atoi(f[i]); err != nil {
 			return HostLimits{}, fmt.Errorf("parse host resources %q: %w", out, err)
 		}
 	}
-	return HostLimits{CPUs: n[0], MemMiB: n[1], DiskMiB: n[2]}, nil
+	return HostLimits{CPUs: n[0], MemMiB: n[1], DiskMiB: n[2], MinDiskMiB: n[3]}, nil
+}
+
+// Status says which of the things a microVM needs are present on the host.
+type Status struct {
+	KVM         bool // /dev/kvm
+	Firecracker bool // the firecracker binary
+	Kernel      bool // vmlinux
+	Rootfs      bool // base root filesystem (tree or legacy image)
+}
+
+// Missing lists what is absent, in plain words.
+func (s Status) Missing() []string {
+	var out []string
+	if !s.KVM {
+		out = append(out, "/dev/kvm")
+	}
+	if !s.Firecracker {
+		out = append(out, "firecracker")
+	}
+	if !s.Kernel {
+		out = append(out, "kernel")
+	}
+	if !s.Rootfs {
+		out = append(out, "root filesystem")
+	}
+	return out
+}
+
+// Status checks the host for KVM, the firecracker binary, the kernel and the base rootfs.
+func (m *Manager) Status(ctx context.Context) (Status, error) {
+	base, bin := shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin)
+	cmd := fmt.Sprintf(
+		`t() { if "$@"; then echo 1; else echo 0; fi; }; `+
+			`t [ -e /dev/kvm ]; `+
+			`if [ -x %[2]s ] || command -v %[2]s >/dev/null 2>&1; then echo 1; else echo 0; fi; `+
+			`t [ -f %[1]s/vmlinux ]; `+
+			`if [ -d %[1]s/rootfs.d ] || [ -f %[1]s/rootfs.ext4 ] || ls -d %[1]s/templates/*/rootfs.d >/dev/null 2>&1; then echo 1; else echo 0; fi`, base, bin)
+	out, err := m.remote.Run(ctx, cmd, nil)
+	if err != nil {
+		return Status{}, fmt.Errorf("check host setup: %w", err)
+	}
+	f := strings.Fields(out)
+	if len(f) != 4 {
+		return Status{}, fmt.Errorf("unexpected status output: %q", out)
+	}
+	return Status{KVM: f[0] == "1", Firecracker: f[1] == "1", Kernel: f[2] == "1", Rootfs: f[3] == "1"}, nil
+}
+
+// CheckAccess verifies that privileged commands work (root, or sudo with the given password).
+func (m *Manager) CheckAccess(ctx context.Context) error {
+	cmd, stdin, err := m.elevate(ctx, "true")
+	if err != nil {
+		return err
+	}
+	if _, err := m.remote.Run(ctx, cmd, stdin); err != nil {
+		return fmt.Errorf("sudo check failed (wrong password, or this user cannot use sudo): %w", err)
+	}
+	return nil
 }
 
 // List returns the microVMs that exist on the host (running or not).
@@ -82,6 +152,112 @@ func (m *Manager) List(ctx context.Context) ([]Info, error) {
 		return nil, fmt.Errorf("list microVMs: %w", err)
 	}
 	return parseList(out, m.cfg.BaseDir), nil
+}
+
+// Template is an OS image the host can build microVM disks from.
+type Template struct {
+	Name       string
+	MinDiskMiB int // smallest disk the template fits on (0 = unknown)
+}
+
+// Templates lists the OS templates on the host: those installed under
+// <base>/templates/<name>/, plus an older single tree or fixed-size image.
+func (m *Manager) Templates(ctx context.Context) ([]Template, error) {
+	cmd := fmt.Sprintf(
+		`b=%[1]s; for d in "$b"/templates/*/; do d=${d%%/}; [ -d "$d/rootfs.d" ] || continue; `+
+			`echo "${d##*/} $(cat "$d/min-mib" 2>/dev/null || echo 0)"; done; `+
+			`if [ -d "$b/rootfs.d" ]; then echo "default $(cat "$b/rootfs.min-mib" 2>/dev/null || echo 0)"; `+
+			`elif [ -f "$b/rootfs.ext4" ]; then echo "legacy-image $(( ($(stat -c %%s "$b/rootfs.ext4") + 1048575) / 1048576 ))"; fi`,
+		shQuote(m.cfg.BaseDir))
+	out, err := m.remote.Run(ctx, cmd, nil)
+	if err != nil {
+		return nil, fmt.Errorf("list templates: %w", err)
+	}
+	return parseTemplates(out), nil
+}
+
+func parseTemplates(out string) []Template {
+	var res []Template
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		if f[0] != "default" && f[0] != "legacy-image" && !templatePattern.MatchString(f[0]) {
+			continue
+		}
+		n, err := strconv.Atoi(f[1])
+		if err != nil || n < 0 {
+			continue
+		}
+		res = append(res, Template{Name: f[0], MinDiskMiB: n})
+	}
+	return res
+}
+
+// Control starts, stops or restarts an existing microVM (its disk is kept).
+func (m *Manager) Control(ctx context.Context, vm *VM, action string) error {
+	if action != "start" && action != "stop" && action != "restart" {
+		return fmt.Errorf("unknown action %q", action)
+	}
+	if !idPattern.MatchString(vm.ID) {
+		return fmt.Errorf("invalid VM id %q", vm.ID)
+	}
+	script := "/tmp/fc-launcher-control-" + vm.ID + ".sh"
+	defer m.removeTemp(script)
+	if err := m.remote.WriteFile(ctx, script, controlScript, 0o700); err != nil {
+		return fmt.Errorf("upload controller: %w", err)
+	}
+	cmd, stdin, err := m.elevate(ctx, fmt.Sprintf("bash %s %s %s %s %s",
+		shQuote(script), shQuote(vm.ID), action, shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin)))
+	if err != nil {
+		return err
+	}
+	if _, err := m.remote.Run(ctx, cmd, stdin); err != nil {
+		return fmt.Errorf("%s microVM: %w", action, err)
+	}
+	return nil
+}
+
+// Install installs Firecracker, the guest kernel and an Ubuntu template on the
+// host by uploading binary (this launcher, which has an `install` subcommand)
+// and running it as root. The host must have the same CPU architecture.
+func (m *Manager) Install(ctx context.Context, binary []byte) error {
+	out, err := m.remote.Run(ctx, "uname -m", nil)
+	if err != nil {
+		return fmt.Errorf("detect architecture: %w", err)
+	}
+	remoteArch := strings.TrimSpace(out)
+	want := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+	if remoteArch != want {
+		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo fc-launcher install' on the server instead", remoteArch, runtime.GOARCH)
+	}
+	id, err := NewVMID()
+	if err != nil {
+		return err
+	}
+	bin := "/tmp/fc-launcher-installer-" + id
+	defer m.removeTemp(bin)
+	if err := m.remote.WriteFile(ctx, bin, binary, 0o700); err != nil {
+		return fmt.Errorf("upload installer: %w", err)
+	}
+	cmd, stdin, err := m.elevate(ctx, fmt.Sprintf("%s install -dir %s -bin-dir %s",
+		shQuote(bin), shQuote(m.cfg.BaseDir), shQuote(pathDir(m.cfg.FirecrackerBin))))
+	if err != nil {
+		return err
+	}
+	m.log.Info("installing Firecracker on the host")
+	if _, err := m.remote.Run(ctx, cmd, stdin); err != nil {
+		return fmt.Errorf("install: %w", err)
+	}
+	return nil
+}
+
+func pathDir(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i > 0 {
+		return p[:i]
+	}
+	return "/usr/local/bin"
 }
 
 // Provision creates and boots a microVM: copies and resizes the base rootfs,
@@ -103,9 +279,16 @@ func (m *Manager) Provision(ctx context.Context, id string, spec Spec, authorize
 		return nil, fmt.Errorf("upload public key: %w", err)
 	}
 
-	argv := fmt.Sprintf("bash %s %s %d %d %d %s %s %s",
+	tpl := spec.Template
+	if tpl == "" {
+		tpl = "default"
+	}
+	if tpl != "default" && tpl != "legacy-image" && !templatePattern.MatchString(tpl) {
+		return nil, fmt.Errorf("invalid template name %q", tpl)
+	}
+	argv := fmt.Sprintf("bash %s %s %d %d %d %s %s %s %s",
 		shQuote(script), shQuote(id), spec.VCPUs, spec.MemMiB, spec.DiskMiB,
-		shQuote(keyFile), shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin))
+		shQuote(keyFile), shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin), shQuote(tpl))
 	cmd, stdin, err := m.elevate(ctx, argv)
 	if err != nil {
 		return nil, err
@@ -142,6 +325,13 @@ func (m *Manager) Destroy(ctx context.Context, vm *VM) error {
 	}
 	m.log.Info("microVM destroyed", "id", vm.ID)
 	return nil
+}
+
+// SetSudoPassword replaces the password used for sudo (e.g. after the user typed it).
+func (m *Manager) SetSudoPassword(p string) {
+	m.mu.Lock()
+	m.sudoPassword = p
+	m.mu.Unlock()
 }
 
 // elevate prefixes argv with sudo unless the login user is already root.
