@@ -135,6 +135,24 @@ func (d *DB) SaveLocalVault(ctx context.Context, w vault.WrappedKey) error {
 	return err
 }
 
+// ResetLocal permanently deletes the local vault and every local-mode SSH
+// server, in one transaction. Used when the master password is forgotten: the
+// credentials cannot be decrypted without it, so they are removed.
+func (d *DB) ResetLocal(ctx context.Context) error {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ssh_servers`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM local_vault`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ---- local SSH servers ----
 
 // LocalServers returns the servers.Store backed by this database.

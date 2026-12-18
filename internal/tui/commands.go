@@ -46,32 +46,28 @@ func (m *Model) deleteAccountServerCmd(url string) tea.Cmd {
 
 // ---- account authentication ----
 
-func (m *Model) registerCmd(email, password string) tea.Cmd {
+func (m *Model) registerCmd(username, password string) tea.Cmd {
 	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg { return registerDoneMsg{c.Register(ctx, email, password)} }
+	return func() tea.Msg {
+		setup, err := c.Register(ctx, username, password)
+		return registerDoneMsg{setup, err}
+	}
 }
 
-func (m *Model) verifyCmd(email, code string) tea.Cmd {
+func (m *Model) loginPasswordCmd(username, password string) tea.Cmd {
 	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg { return verifyDoneMsg{c.VerifyEmail(ctx, email, code)} }
+	return func() tea.Msg {
+		setup, err := c.LoginPassword(ctx, username, password)
+		return loginPasswordDoneMsg{setup, err}
+	}
 }
 
-func (m *Model) resendCmd(email string) tea.Cmd {
-	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg { return resendDoneMsg{c.ResendVerification(ctx, email)} }
-}
-
-func (m *Model) loginPasswordCmd(email, password string) tea.Cmd {
-	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg { return loginPasswordDoneMsg{c.LoginPassword(ctx, email, password)} }
-}
-
-// loginFinishCmd completes login with the emailed code, then opens the vault
+// loginFinishCmd completes login (or authenticator setup) with the code, then opens the vault
 // with the account password (creating it on first login) and loads the servers.
 func (m *Model) loginFinishCmd(code string) tea.Cmd {
 	ctx, c, password := m.ctx, m.acct.client, m.pending.password
 	return func() tea.Msg {
-		if err := c.LoginOTP(ctx, code); err != nil {
+		if err := c.VerifyTOTP(ctx, code); err != nil {
 			return unlockedMsg{stage: "otp", err: err}
 		}
 		fail := func(err error) tea.Msg {
@@ -180,6 +176,11 @@ func (m *Model) localVaultCmd() tea.Cmd {
 		w, err := db.LocalVault(ctx)
 		return localVaultMsg{exists: w != nil, err: err}
 	}
+}
+
+func (m *Model) resetLocalCmd() tea.Cmd {
+	ctx, db := m.ctx, m.db
+	return func() tea.Msg { return localResetMsg{db.ResetLocal(ctx)} }
 }
 
 func (m *Model) localUnlockCmd(password string, create bool) tea.Cmd {

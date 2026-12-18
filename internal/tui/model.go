@@ -31,10 +31,11 @@ const (
 	scAddAccount                  // form: name + address
 	scAuthMenu                    // Log in / Register
 	scRegister                    // form
-	scVerify                      // form: registration email code
 	scLogin                       // form
-	scLoginOTP                    // form: login email code
+	scLoginOTP                    // form: authenticator code
+	scTOTPSetup                   // QR code + confirmation code
 	scMaster                      // form: local-mode master password
+	scResetConfirm                // form: type RESET to delete local data
 	scSaved                       // saved SSH servers
 	scServerForm                  // form: add / edit SSH server
 	scChangePw                    // form
@@ -51,14 +52,14 @@ const (
 type accountSession struct {
 	name, url string
 	client    *api.Client
-	email     string
+	username  string
 	key       []byte // vault key
 	keep      bool   // keep signed in while the app runs
 }
 
 type pendingAuth struct {
-	email, password string
-	keep            bool
+	username, password string
+	keep               bool
 }
 
 // Model is the root Bubble Tea model.
@@ -91,6 +92,8 @@ type Model struct {
 	records        []servers.Record
 	sel            int
 	pending        pendingAuth
+	totp           *api.TOTPSetup // authenticator setup being shown
+	totpBackup     bool           // show backup codes instead of the QR code
 	editing        *servers.Record
 	masterCreate   bool
 
@@ -220,27 +223,8 @@ func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
 			m.fail(scRegister, msg.err)
 			return nil, true
 		}
-		m.openForm(scVerify, []field{{label: "Email code"}})
-		m.notice = "We emailed a verification code to " + m.pending.email + "."
-		return textinput.Blink, true
-
-	case resendDoneMsg:
-		if msg.err != nil {
-			m.fail(scVerify, msg.err)
-			return nil, true
-		}
-		m.screen, m.notice = scVerify, "Sent a new code."
-		return nil, true
-
-	case verifyDoneMsg:
-		if msg.err != nil {
-			m.fail(scVerify, msg.err)
-			return nil, true
-		}
-		email := m.pending.email
-		m.pending = pendingAuth{}
-		m.openLogin(email)
-		m.notice = "Email verified. You can log in now."
+		m.openTOTPSetup(msg.setup)
+		m.notice = "Account created. Add it to your authenticator app, then enter a code."
 		return textinput.Blink, true
 
 	case loginPasswordDoneMsg:
@@ -248,8 +232,12 @@ func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
 			m.fail(scLogin, msg.err)
 			return nil, true
 		}
-		m.openForm(scLoginOTP, []field{{label: "Email code"}})
-		m.notice = "Enter the login code we emailed to " + m.pending.email + "."
+		if msg.setup != nil {
+			m.openTOTPSetup(msg.setup)
+			m.notice = "This account has no authenticator app yet. Add it now, then enter a code."
+			return textinput.Blink, true
+		}
+		m.openForm(scLoginOTP, []field{{label: "Authenticator code (or a backup code)"}})
 		return textinput.Blink, true
 
 	case localVaultMsg:
@@ -259,14 +247,20 @@ func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
 		}
 		m.masterCreate = !msg.exists
 		if msg.exists {
-			m.openForm(scMaster, []field{{label: "Master password", password: true}})
+			m.openMasterUnlock()
 		} else {
-			m.openForm(scMaster, []field{
-				{label: "Create a master password (protects your saved SSH credentials)", password: true},
-				{label: "Confirm master password", password: true},
-			})
-			m.notice = "There is no way to recover this password if you forget it."
+			m.openMasterCreate()
 		}
+		return textinput.Blink, true
+
+	case localResetMsg:
+		if msg.err != nil {
+			m.fail(scResetConfirm, msg.err)
+			return nil, true
+		}
+		m.masterCreate = true
+		m.openMasterCreate()
+		m.notice = "The old master password and everything saved with it were deleted. Create a new master password."
 		return textinput.Blink, true
 
 	case unlockedMsg:
@@ -459,9 +453,14 @@ func (m *Model) onUnlocked(msg unlockedMsg) tea.Cmd {
 	if msg.err != nil {
 		switch {
 		case msg.stage == "otp":
-			m.fail(scLoginOTP, msg.err)
-		case m.acct != nil && m.pending.email != "": // a fresh login failed after the code step
-			m.openLogin(m.pending.email)
+			if m.totp != nil {
+				m.fail(scTOTPSetup, msg.err)
+			} else {
+				m.fail(scLoginOTP, msg.err)
+			}
+		case m.acct != nil && m.pending.username != "": // a fresh login failed after the code step
+			m.totp = nil
+			m.openLogin(m.pending.username)
 			m.errMsg = msg.err.Error()
 			return textinput.Blink
 		case m.acct != nil: // resuming a retained session failed: it expired
@@ -477,11 +476,11 @@ func (m *Model) onUnlocked(msg unlockedMsg) tea.Cmd {
 	m.key, m.svc, m.records, m.sel = msg.key, msg.svc, msg.records, 0
 	if m.acct != nil {
 		m.acct.key = msg.key
-		if m.pending.email != "" {
-			m.acct.email, m.acct.keep = m.pending.email, m.pending.keep
+		if m.pending.username != "" {
+			m.acct.username, m.acct.keep = m.pending.username, m.pending.keep
 		}
 	}
-	m.pending = pendingAuth{} // forget the typed password
+	m.pending, m.totp = pendingAuth{}, nil // forget the typed password and the setup secret
 	m.screen, m.errMsg, m.notice = scSaved, "", ""
 	return nil
 }
@@ -493,15 +492,33 @@ func (m *Model) openForm(sc screen, fields []field) {
 	m.screen, m.errMsg = sc, ""
 }
 
-func (m *Model) openLogin(email string) {
+func (m *Model) openMasterUnlock() {
+	m.openForm(scMaster, []field{{label: "Master password", password: true}})
+}
+
+func (m *Model) openMasterCreate() {
+	m.openForm(scMaster, []field{
+		{label: "Create a master password (protects your saved SSH credentials)", password: true},
+		{label: "Confirm master password", password: true},
+	})
+	m.notice = "There is no way to recover this password if you forget it."
+}
+
+func (m *Model) openLogin(username string) {
 	m.openForm(scLogin, []field{
-		{label: "Email", value: email},
+		{label: "Username", value: username},
 		{label: "Password", password: true},
 		{label: "Keep me signed in while the app is open (←/→)", choices: []string{"no", "yes"}},
 	})
-	if email != "" {
+	if username != "" {
 		m.f.setFocus(1)
 	}
+}
+
+// openTOTPSetup shows the authenticator setup (QR code, key, backup codes) with a code field.
+func (m *Model) openTOTPSetup(setup *api.TOTPSetup) {
+	m.totp, m.totpBackup = setup, false
+	m.openForm(scTOTPSetup, []field{{label: "Code from your authenticator app"}})
 }
 
 func (m *Model) entry(id string) *vmEntry {
@@ -596,7 +613,7 @@ func (m *Model) handleKey(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.keysRemote(msg)
 	case scFirecracker:
 		return m.keysFirecracker(msg)
-	case scAddAccount, scRegister, scVerify, scLogin, scLoginOTP, scMaster, scServerForm, scChangePw, scSudo, scNewVM:
+	case scAddAccount, scRegister, scLogin, scLoginOTP, scTOTPSetup, scMaster, scResetConfirm, scServerForm, scChangePw, scSudo, scNewVM:
 		return m.keysForm(msg)
 	}
 	return m, nil
@@ -614,9 +631,15 @@ func (m *Model) keysForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.f.prev()
 	case "esc":
 		return m.formBack()
-	case "ctrl+r":
-		if m.screen == scVerify {
-			return m, tea.Batch(m.goBusy("Sending a new code…", scVerify), m.resendCmd(m.pending.email))
+	case "ctrl+r": // forgot the master password
+		if m.screen == scMaster && !m.masterCreate {
+			m.openForm(scResetConfirm, []field{{label: "Type RESET to confirm"}})
+			return m, textinput.Blink
+		}
+	case "ctrl+t":
+		if m.screen == scTOTPSetup {
+			m.totpBackup = !m.totpBackup
+			return m, nil
 		}
 	case "enter":
 		if !m.f.onLast() {
@@ -636,14 +659,21 @@ func (m *Model) formBack() (tea.Model, tea.Cmd) {
 	switch m.screen {
 	case scAddAccount:
 		m.screen = scStartup
-	case scRegister, scLogin, scVerify:
+	case scRegister, scLogin:
 		m.pending = pendingAuth{}
 		m.screen = scAuthMenu
 	case scLoginOTP:
-		m.openLogin(m.pending.email)
+		m.openLogin(m.pending.username)
 		return m, textinput.Blink
+	case scTOTPSetup: // leave unfinished; the next login resumes setup
+		m.totp, m.pending = nil, pendingAuth{}
+		m.screen = scAuthMenu
+		return m, m.logoutCmd(m.acct)
 	case scMaster:
 		m.screen = scStartup
+	case scResetConfirm:
+		m.openMasterUnlock()
+		return m, textinput.Blink
 	case scServerForm, scChangePw:
 		m.screen = scSaved
 	case scSudo:
@@ -660,24 +690,23 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 		return m.submitAddAccount()
 	case scRegister:
 		return m.submitRegister()
-	case scVerify:
-		code := m.f.text(0)
-		if code == "" {
-			m.errMsg = "Enter the code from the email."
-			return m, nil
-		}
-		return m, tea.Batch(m.goBusy("Verifying…", scVerify), m.verifyCmd(m.pending.email, code))
 	case scLogin:
 		return m.submitLogin()
-	case scLoginOTP:
+	case scLoginOTP, scTOTPSetup:
 		code := m.f.text(0)
 		if code == "" {
-			m.errMsg = "Enter the code from the email."
+			m.errMsg = "Enter the code from your authenticator app."
 			return m, nil
 		}
-		return m, tea.Batch(m.goBusy("Signing in and unlocking your vault…", scLoginOTP), m.loginFinishCmd(code))
+		return m, tea.Batch(m.goBusy("Signing in and unlocking your vault…", m.screen), m.loginFinishCmd(code))
 	case scMaster:
 		return m.submitMaster()
+	case scResetConfirm:
+		if m.f.text(0) != "RESET" {
+			m.errMsg = "Type RESET in capital letters to confirm, or press esc to go back."
+			return m, nil
+		}
+		return m, tea.Batch(m.goBusy("Deleting local data…", scResetConfirm), m.resetLocalCmd())
 	case scServerForm:
 		return m.submitServerForm()
 	case scChangePw:
@@ -809,7 +838,7 @@ func (m *Model) keysAuthMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.openLogin("")
 		case 1:
 			m.openForm(scRegister, []field{
-				{label: "Email"},
+				{label: "Username (letters, digits, . _ -)"},
 				{label: "Password (at least 10 characters)", password: true},
 				{label: "Confirm password", password: true},
 			})
@@ -832,35 +861,44 @@ func (m *Model) keysAuthMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func validEmail(s string) bool {
-	at := strings.IndexByte(s, '@')
-	return at > 0 && strings.Contains(s[at:], ".") && !strings.ContainsAny(s, " ")
+// validUsername allows 3-32 letters, digits, dot, underscore and dash.
+func validUsername(s string) bool {
+	if len(s) < 3 || len(s) > 32 {
+		return false
+	}
+	for _, r := range s {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Model) submitRegister() (tea.Model, tea.Cmd) {
-	email, pw := m.f.text(0), m.f.value(1)
+	user, pw := m.f.text(0), m.f.value(1)
 	switch {
-	case !validEmail(email):
-		m.errMsg = "Enter a valid email address."
+	case !validUsername(user):
+		m.errMsg = "The username must be 3-32 characters: letters, digits, dot, underscore or dash."
 	case len(pw) < 10:
 		m.errMsg = "The password must be at least 10 characters."
 	case pw != m.f.value(2):
 		m.errMsg = "The passwords do not match."
 	default:
-		m.pending = pendingAuth{email: email, password: pw}
-		return m, tea.Batch(m.goBusy("Creating your account…", scRegister), m.registerCmd(email, pw))
+		m.pending = pendingAuth{username: user, password: pw}
+		return m, tea.Batch(m.goBusy("Creating your account…", scRegister), m.registerCmd(user, pw))
 	}
 	return m, nil
 }
 
 func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
-	email, pw := m.f.text(0), m.f.value(1)
-	if !validEmail(email) || pw == "" {
-		m.errMsg = "Enter your email and password."
+	user, pw := m.f.text(0), m.f.value(1)
+	if user == "" || pw == "" {
+		m.errMsg = "Enter your username and password."
 		return m, nil
 	}
-	m.pending = pendingAuth{email: email, password: pw, keep: m.f.value(2) == "yes"}
-	return m, tea.Batch(m.goBusy("Checking your password…", scLogin), m.loginPasswordCmd(email, pw))
+	m.pending = pendingAuth{username: user, password: pw, keep: m.f.value(2) == "yes"}
+	return m, tea.Batch(m.goBusy("Checking your password…", scLogin), m.loginPasswordCmd(user, pw))
 }
 
 func (m *Model) submitMaster() (tea.Model, tea.Cmd) {

@@ -4,7 +4,7 @@ A terminal app (Go + Bubble Tea) for managing SSH servers and Firecracker microV
 
 ```
 startup menu ─ Official Server ─┐
-              Self-hosted Servers ─┼─ log in (email + password + email code) ─┐
+              Self-hosted Servers ─┼─ log in (username + password + authenticator code) ─┐
               Add Server           │                                          ├─ saved SSH servers ─ connect
               Local Mode ──────────┴─ master password (local SQLite) ─────────┘        │
                                                          ┌──────────────────────────────┤
@@ -14,7 +14,8 @@ startup menu ─ Official Server ─┐
 ## Build
 
 ```sh
-go get modernc.org/sqlite@latest   # pure-Go SQLite driver, no CGO
+go get modernc.org/sqlite@latest            # pure-Go SQLite driver, no CGO
+go get github.com/skip2/go-qrcode@latest    # QR code for the authenticator setup
 go mod tidy
 make test && make build
 ```
@@ -29,11 +30,11 @@ Flags: `--official-url`, `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `-
 - Encryption and decryption happen on this machine, for both local storage (SQLite) and the account server.
 - Session cookies live only in memory and are dropped at exit (the app also signs out). No vault recovery.
 - SSH goes directly from this machine to your server. Host keys are pinned per saved server by SHA-256 fingerprint; an unknown key asks you, a changed key is refused.
-- The app refuses to log in to an account server that does not require the email code.
+- Accounts have no email: a unique username, a password and a TOTP authenticator app (scan a QR code or type the key; backup codes are shown once). Login always needs the authenticator code.
 
 ## Account server contract
 
-Authentication uses Better Auth defaults (`/api/auth/sign-up/email`, `/api/auth/email-otp/verify-email`, `/api/auth/sign-in/email` with the two-factor plugin: `/api/auth/two-factor/send-otp` and `/verify-otp`, `/api/auth/change-password`, `/api/auth/sign-out`). Two endpoints are this app's own and must be implemented on the account server:
+Authentication uses Better Auth with the **username** and **two-factor (TOTP)** plugins, and email verification turned off: `/api/auth/sign-up/email` (the app sends a reserved placeholder address derived from the username, which is never used), `/api/auth/is-username-available`, `/api/auth/sign-in/username`, `/api/auth/two-factor/enable`, `/verify-totp` and `/verify-backup-code`, `/api/auth/change-password`, `/api/auth/sign-out`. An account whose authenticator setup was never finished is completed at its next login. Two endpoints are this app's own and must be implemented on the account server:
 
 | Method | Path | Body / response |
 |---|---|---|

@@ -100,26 +100,35 @@ func (m *Model) dialogBody() string {
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		help(formHelp)
-	case scVerify:
-		sub("Verify your email")
-		b.WriteString(m.f.view() + "\n")
-		notice()
-		help("enter verify  •  ctrl+r send a new code  •  esc back")
 	case scLogin:
 		sub("Log in to " + m.accountName())
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		help(formHelp)
 	case scLoginOTP:
-		sub("Two-step verification")
+		sub("Two-step verification: enter the 6-digit code from your authenticator app")
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		help("enter continue  •  esc back to login")
+	case scTOTPSetup:
+		b.WriteString(m.totpBody())
 	case scMaster:
 		sub("Local Mode: credentials are encrypted on this machine")
 		b.WriteString(m.f.view() + "\n")
 		notice()
-		help("tab/↑↓ move  •  enter unlock  •  esc back")
+		if m.masterCreate {
+			help("tab/↑↓ move  •  enter create  •  esc back")
+		} else {
+			help("enter unlock  •  ctrl+r forgot password  •  esc back")
+		}
+	case scResetConfirm:
+		b.WriteString("\n" + styleErr.Render("Reset the master password?") + "\n\n")
+		b.WriteString("Your saved Local Mode servers and their passwords/keys are encrypted\nwith the old master password, so they cannot be recovered.\n")
+		b.WriteString(styleErr.Render("Resetting permanently deletes all of them.") + "\n")
+		b.WriteString("Account servers and online accounts are not affected.\n\n")
+		b.WriteString(m.f.view() + "\n")
+		notice()
+		help("enter delete everything and set a new password  •  esc go back")
 	case scServerForm:
 		if m.editing != nil {
 			sub("Edit server")
@@ -249,8 +258,8 @@ func (m *Model) savedView() string {
 	right := "Local Mode"
 	if m.acct != nil {
 		right = m.acct.name
-		if m.acct.email != "" {
-			right += " · " + m.acct.email
+		if m.acct.username != "" {
+			right += " · " + m.acct.username
 		}
 	}
 	footer := "↑/↓ select  •  enter connect  •  n add  •  e edit  •  d delete  •  p change password  •  esc back"

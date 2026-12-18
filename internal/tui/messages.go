@@ -3,6 +3,7 @@ package tui
 import (
 	"golang.org/x/crypto/ssh"
 
+	"github.com/saumyadip/fc-launcher/internal/api"
 	"github.com/saumyadip/fc-launcher/internal/firecracker"
 	"github.com/saumyadip/fc-launcher/internal/keygen"
 	"github.com/saumyadip/fc-launcher/internal/servers"
@@ -19,13 +20,22 @@ type accountServersMsg struct {
 
 type accountServerSavedMsg struct{ err error }
 
-type registerDoneMsg struct{ err error }
+// registerDoneMsg: the account exists and authenticator setup has started.
+type registerDoneMsg struct {
+	setup *api.TOTPSetup
+	err   error
+}
 
-type verifyDoneMsg struct{ err error }
+// loginPasswordDoneMsg: password accepted. setup is nil when the server now
+// wants an authenticator code; non-nil when the account has no authenticator
+// yet and setup started.
+type loginPasswordDoneMsg struct {
+	setup *api.TOTPSetup
+	err   error
+}
 
-type resendDoneMsg struct{ err error }
-
-type loginPasswordDoneMsg struct{ err error }
+// localResetMsg: the forgotten-master-password reset finished.
+type localResetMsg struct{ err error }
 
 type localVaultMsg struct {
 	exists bool

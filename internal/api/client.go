@@ -1,6 +1,6 @@
 // Package api talks to an account server over HTTPS REST. Authentication uses
-// the Better Auth endpoints (email/password, email OTP, two-factor OTP); the
-// session lives only in this client's in-memory cookie jar.
+// the Better Auth endpoints (username + password, then a TOTP code from an
+// authenticator app); the session lives only in this client's in-memory cookie jar.
 //
 // The Better Auth paths below are its documented defaults. The /api/vault and
 // /api/servers endpoints are this app's own contract with the account server.
@@ -23,16 +23,16 @@ import (
 
 // Endpoint paths.
 const (
-	pathSignUp          = "/api/auth/sign-up/email"
-	pathVerifyEmail     = "/api/auth/email-otp/verify-email"
-	pathSendVerifyOTP   = "/api/auth/email-otp/send-verification-otp"
-	pathSignIn          = "/api/auth/sign-in/email"
-	pathTwoFactorSend   = "/api/auth/two-factor/send-otp"
-	pathTwoFactorVerify = "/api/auth/two-factor/verify-otp"
-	pathSignOut         = "/api/auth/sign-out"
-	pathChangePassword  = "/api/auth/change-password"
-	pathVault           = "/api/vault"
-	pathServers         = "/api/servers"
+	pathSignUp            = "/api/auth/sign-up/email"
+	pathUsernameAvailable = "/api/auth/is-username-available"
+	pathSignInUsername    = "/api/auth/sign-in/username"
+	pathTwoFactorEnable   = "/api/auth/two-factor/enable"
+	pathTwoFactorVerify   = "/api/auth/two-factor/verify-totp"
+	pathTwoFactorBackup   = "/api/auth/two-factor/verify-backup-code"
+	pathSignOut           = "/api/auth/sign-out"
+	pathChangePassword    = "/api/auth/change-password"
+	pathVault             = "/api/vault"
+	pathServers           = "/api/servers"
 )
 
 const maxBody = 4 << 20
@@ -155,49 +155,101 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	return nil
 }
 
-// ---- registration ----
+// ---- registration and login (username + password + authenticator code) ----
 
-// Register creates an account; the server emails a verification OTP.
-func (c *Client) Register(ctx context.Context, email, password string) error {
-	name := email
-	if i := strings.IndexByte(email, '@'); i > 0 {
-		name = email[:i]
+// TOTPSetup is what the server returns when authenticator (TOTP) login is switched on.
+type TOTPSetup struct {
+	URI         string   // otpauth:// URI, shown as a QR code
+	Secret      string   // base32 secret for manual entry
+	BackupCodes []string // one-time codes for when the authenticator is lost
+}
+
+// placeholderEmail fills the email slot Better Auth requires. Accounts here
+// have no email: this reserved, never-delivered address is derived from the
+// username (the account server must not require email verification).
+func placeholderEmail(username string) string {
+	return strings.ToLower(username) + "@users.fc-launcher.invalid"
+}
+
+// UsernameAvailable asks whether a username is free (Better Auth username plugin).
+func (c *Client) UsernameAvailable(ctx context.Context, username string) (bool, error) {
+	var res struct {
+		Available bool `json:"available"`
 	}
-	return c.do(ctx, http.MethodPost, pathSignUp, map[string]any{"email": email, "password": password, "name": name}, nil)
+	if err := c.do(ctx, http.MethodPost, pathUsernameAvailable, map[string]any{"username": username}, &res); err != nil {
+		return false, err
+	}
+	return res.Available, nil
 }
 
-// ResendVerification asks the server to email a new verification OTP.
-func (c *Client) ResendVerification(ctx context.Context, email string) error {
-	return c.do(ctx, http.MethodPost, pathSendVerifyOTP, map[string]any{"email": email, "type": "email-verification"}, nil)
+// Register creates an account and switches on authenticator login. The caller
+// must show the returned setup and then confirm a code with VerifyTOTP.
+func (c *Client) Register(ctx context.Context, username, password string) (*TOTPSetup, error) {
+	if ok, err := c.UsernameAvailable(ctx, username); err == nil && !ok {
+		return nil, errors.New("that username is already taken")
+	}
+	body := map[string]any{"email": placeholderEmail(username), "password": password, "name": username, "username": username}
+	if err := c.do(ctx, http.MethodPost, pathSignUp, body, nil); err != nil {
+		return nil, err
+	}
+	setup, err := c.EnableTOTP(ctx, password)
+	if err != nil {
+		_ = c.Logout(ctx)
+		return nil, err
+	}
+	return setup, nil
 }
 
-// VerifyEmail confirms the registration OTP.
-func (c *Client) VerifyEmail(ctx context.Context, email, otp string) error {
-	return c.do(ctx, http.MethodPost, pathVerifyEmail, map[string]any{"email": email, "otp": otp}, nil)
+// EnableTOTP starts authenticator setup for the signed-in account.
+func (c *Client) EnableTOTP(ctx context.Context, password string) (*TOTPSetup, error) {
+	var res struct {
+		TotpURI     string   `json:"totpURI"`
+		BackupCodes []string `json:"backupCodes"`
+	}
+	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "fc-launcher"}, &res); err != nil {
+		return nil, err
+	}
+	secret := ""
+	if u, err := url.Parse(res.TotpURI); err == nil {
+		secret = u.Query().Get("secret")
+	}
+	if res.TotpURI == "" || secret == "" {
+		return nil, errors.New("the account server did not return an authenticator secret")
+	}
+	return &TOTPSetup{URI: res.TotpURI, Secret: secret, BackupCodes: res.BackupCodes}, nil
 }
 
-// ---- login (password, then mandatory email OTP) ----
-
-// LoginPassword checks email and password and triggers the email OTP. The app
-// requires a second factor, so a server that logs the user in without asking
-// for the code is rejected.
-func (c *Client) LoginPassword(ctx context.Context, email, password string) error {
+// LoginPassword checks username and password. It returns nil when the server
+// now wants a code from the authenticator app. If the account has no
+// authenticator yet (an unfinished registration), the session is already open,
+// so authenticator setup starts right away and its details are returned.
+func (c *Client) LoginPassword(ctx context.Context, username, password string) (*TOTPSetup, error) {
 	var res struct {
 		TwoFactorRedirect bool `json:"twoFactorRedirect"`
 	}
-	if err := c.do(ctx, http.MethodPost, pathSignIn, map[string]any{"email": email, "password": password}, &res); err != nil {
-		return err
+	if err := c.do(ctx, http.MethodPost, pathSignInUsername, map[string]any{"username": username, "password": password}, &res); err != nil {
+		return nil, err
 	}
-	if !res.TwoFactorRedirect {
+	if res.TwoFactorRedirect {
+		return nil, nil
+	}
+	setup, err := c.EnableTOTP(ctx, password)
+	if err != nil {
 		_ = c.Logout(ctx)
-		return errors.New("this account server did not require the email code, which this app requires; refusing to continue")
+		return nil, fmt.Errorf("this account has no authenticator app yet, and setting one up failed: %w", err)
 	}
-	return c.do(ctx, http.MethodPost, pathTwoFactorSend, map[string]any{}, nil)
+	return setup, nil
 }
 
-// LoginOTP completes login with the emailed code. The session cookie stays in RAM.
-func (c *Client) LoginOTP(ctx context.Context, code string) error {
-	return c.do(ctx, http.MethodPost, pathTwoFactorVerify, map[string]any{"code": code, "trustDevice": false}, nil)
+// VerifyTOTP completes login (or confirms setup) with a 6-digit authenticator
+// code. A backup code (it contains a dash) is accepted at login too.
+func (c *Client) VerifyTOTP(ctx context.Context, code string) error {
+	code = strings.TrimSpace(code)
+	path := pathTwoFactorVerify
+	if strings.Contains(code, "-") || len(code) > 8 {
+		path = pathTwoFactorBackup
+	}
+	return c.do(ctx, http.MethodPost, path, map[string]any{"code": code, "trustDevice": false}, nil)
 }
 
 // Logout ends the session on the server and drops all cookies from memory.
