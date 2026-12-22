@@ -35,13 +35,16 @@ func (m *Model) accountServersCmd() tea.Cmd {
 func (m *Model) addAccountServerCmd(name, url string) tea.Cmd {
 	ctx, db := m.ctx, m.db
 	return func() tea.Msg {
-		return accountServerSavedMsg{db.AddAccountServer(ctx, storage.AccountServer{Name: name, URL: url})}
+		err := db.AddAccountServer(ctx, storage.AccountServer{Name: name, URL: url})
+		return accountServerSavedMsg{err: err, notice: "Added " + name + "."}
 	}
 }
 
 func (m *Model) deleteAccountServerCmd(url string) tea.Cmd {
 	ctx, db := m.ctx, m.db
-	return func() tea.Msg { return accountServerSavedMsg{db.DeleteAccountServer(ctx, url)} }
+	return func() tea.Msg {
+		return accountServerSavedMsg{err: db.DeleteAccountServer(ctx, url), notice: "Server removed."}
+	}
 }
 
 // ---- account authentication ----
@@ -110,7 +113,7 @@ func (m *Model) resumeCmd(s *accountSession) tea.Cmd {
 		if err != nil {
 			return unlockedMsg{stage: "vault", err: err}
 		}
-		return unlockedMsg{key: s.key, svc: svc, records: records, online: true}
+		return unlockedMsg{key: s.key, svc: svc, records: records, online: true, borrowedKey: true}
 	}
 }
 
@@ -360,7 +363,7 @@ func (m *Model) controlCmd(e *vmEntry, action string) tea.Cmd {
 func (m *Model) keygenCmd(e *vmEntry) tea.Cmd {
 	id, dir := e.id, m.keyDir(e.id)
 	return func() tea.Msg {
-		kp, err := keygen.Generate(dir, "fc-launcher-"+id)
+		kp, err := keygen.Generate(dir, "hlko-"+id)
 		if err != nil {
 			return stepFailedMsg{id, err}
 		}
@@ -432,4 +435,3 @@ func (m *Model) destroyCmd(e *vmEntry) tea.Cmd {
 }
 
 func (m *Model) keyDir(id string) string { return filepath.Join(m.cfg.DataDir, "keys", id) }
-

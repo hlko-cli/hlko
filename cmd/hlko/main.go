@@ -1,5 +1,5 @@
-// Command fc-launcher is a terminal application for managing SSH servers and
-// Firecracker microVMs on them. Saved servers live in a local encrypted vault
+// Command hlko (HLKO: Hybrid LLM & Kernel Orchestrator) is a terminal
+// application for managing SSH servers and Firecracker microVMs on them. Saved servers live in a local encrypted vault
 // (Local Mode) or on an account server; credentials are encrypted client-side.
 package main
 
@@ -37,7 +37,6 @@ func run() int {
 	}
 
 	var showVersion bool
-	flag.StringVar(&cfg.OfficialServerURL, "official-url", cfg.OfficialServerURL, "account server behind the \"Official Server\" menu entry")
 	flag.StringVar(&cfg.BaseDir, "base-dir", cfg.BaseDir, "directory on the SSH server holding vmlinux, OS templates and per-VM state")
 	flag.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "path to the firecracker binary on the host")
 	flag.DurationVar(&cfg.BootTimeout, "boot-timeout", cfg.BootTimeout, "how long to wait for the microVM's sshd")
@@ -45,12 +44,16 @@ func run() int {
 	flag.Parse()
 
 	if showVersion {
-		fmt.Println("fc-launcher", version)
+		fmt.Println("hlko", version)
 		return 0
 	}
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintln(os.Stderr, "invalid configuration:", err)
 		return 2
+	}
+
+	if err := config.MigrateLegacy(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: could not move data from the old fc-launcher folder:", err)
 	}
 
 	log, closeLog, err := logging.New(cfg.LogPath)
@@ -80,7 +83,7 @@ func run() int {
 	return 0
 }
 
-// runInstall implements `fc-launcher install`: it installs Firecracker, the
+// runInstall implements `hlko install`: it installs Firecracker, the
 // guest kernel and the Ubuntu root filesystem on this machine. Needs root.
 func runInstall(args []string) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)

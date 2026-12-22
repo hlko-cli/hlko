@@ -120,7 +120,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "fc-launcher")
+	req.Header.Set("User-Agent", "hlko")
 	// Better Auth rejects cookie-bearing requests without an Origin header.
 	req.Header.Set("Origin", c.base.Scheme+"://"+c.base.Host)
 	if in != nil {
@@ -206,7 +206,7 @@ func (c *Client) EnableTOTP(ctx context.Context, password string) (*TOTPSetup, e
 		TotpURI     string   `json:"totpURI"`
 		BackupCodes []string `json:"backupCodes"`
 	}
-	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "fc-launcher"}, &res); err != nil {
+	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "HLKO"}, &res); err != nil {
 		return nil, err
 	}
 	secret := ""

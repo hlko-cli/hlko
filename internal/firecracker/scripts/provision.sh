@@ -6,7 +6,7 @@ set -Eeuo pipefail
 
 VM_ID=$1 VCPUS=$2 MEM_MIB=$3 DISK_MIB=$4 PUBKEY_FILE=$5 BASE_DIR=$6 FC_BIN=$7 TEMPLATE=${8:-default}
 
-log() { printf '[fc-launcher] %s\n' "$*" >&2; }
+log() { printf '[hlko] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 # Report exactly which command failed (and where) for any unexpected error.
 trap 'rc=$?; log "ERROR: command failed (exit $rc) at line $LINENO: $BASH_COMMAND"' ERR
@@ -41,7 +41,7 @@ trap cleanup EXIT
 for t in ip mount umount truncate flock stat install; do
   command -v "$t" >/dev/null || die "missing tool: $t"
 done
-[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: fc-launcher install)"
+[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: hlko install)"
 
 # Base root filesystem for the chosen template: a directory tree (the disk is built at
 # exactly the requested size) or, for older installs, a fixed-size image that is
@@ -64,7 +64,7 @@ elif [ -z "$TREE" ] && [ -f "$BASE_ROOTFS" ]; then
   for t in cp e2fsck resize2fs; do command -v "$t" >/dev/null || die "missing tool: $t"; done
   min_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
 else
-  die "OS template '$TEMPLATE' not found under $BASE_DIR (run: fc-launcher install)"
+  die "OS template '$TEMPLATE' not found under $BASE_DIR (run: hlko install)"
 fi
 [[ $min_mib =~ ^[0-9]+$ ]] || die "invalid minimum disk size '$min_mib'"
 [ "$DISK_MIB" -ge "$min_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the minimum for this image (${min_mib} MiB)"

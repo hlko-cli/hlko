@@ -18,7 +18,10 @@ type accountServersMsg struct {
 	err  error
 }
 
-type accountServerSavedMsg struct{ err error }
+type accountServerSavedMsg struct {
+	err    error
+	notice string
+}
 
 // registerDoneMsg: the account exists and authenticator setup has started.
 type registerDoneMsg struct {
@@ -45,12 +48,13 @@ type localVaultMsg struct {
 // unlockedMsg reports that the vault is open (after OTP + vault for an
 // account, or master password for local mode) and carries the saved servers.
 type unlockedMsg struct {
-	key     []byte
-	svc     *servers.Service
-	records []servers.Record
-	online  bool
-	stage   string // "otp" or "vault": where to return on error
-	err     error
+	key         []byte
+	svc         *servers.Service
+	records     []servers.Record
+	online      bool
+	stage       string // "otp" or "vault": where to return on error
+	err         error
+	borrowedKey bool // key is owned by a retained account session; do not zero it
 }
 
 type recordsMsg struct {

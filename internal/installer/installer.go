@@ -1,4 +1,4 @@
-// Package installer installs everything fc-launcher needs on an Ubuntu host:
+// Package installer installs everything hlko needs on an Ubuntu host:
 //
 //	/usr/local/bin/firecracker, /usr/local/bin/jailer   (official release, checksum verified)
 //	/var/lib/fc-launcher/vmlinux                        (Firecracker CI guest kernel)
@@ -44,16 +44,16 @@ import (
 )
 
 const (
-	kernelName = "vmlinux"
-	rootfsName = "rootfs.ext4" // legacy fixed-size image, removed on install
+	kernelName     = "vmlinux"
+	rootfsName     = "rootfs.ext4" // legacy fixed-size image, removed on install
 	rootfsTreeName = "rootfs.d"
 	rootfsMinName  = "min-mib"
-	vmsDirName = "vms"
-	manifest   = ".installed.json"
+	vmsDirName     = "vms"
+	manifest       = ".installed.json"
 	// Path-style URL: the bucket name contains dots, so the virtual-hosted form
 	// (spec.ccfc.min.s3.amazonaws.com) fails TLS verification.
-	ciBucket = "https://s3.amazonaws.com/spec.ccfc.min/"
-	fcRepoURL  = "https://github.com/firecracker-microvm/firecracker/releases"
+	ciBucket  = "https://s3.amazonaws.com/spec.ccfc.min/"
+	fcRepoURL = "https://github.com/firecracker-microvm/firecracker/releases"
 )
 
 type config struct {
@@ -118,7 +118,7 @@ func Run(ctx context.Context, o Options) error {
 
 func run(ctx context.Context, cfg *config) error {
 	if os.Geteuid() != 0 {
-		return errors.New("must run as root (try: sudo fc-launcher install)")
+		return errors.New("must run as root (try: sudo hlko install)")
 	}
 	a, err := detectArch()
 	if err != nil {

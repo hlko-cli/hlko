@@ -1,14 +1,13 @@
-# fc-launcher
+# HLKO : Hybrid LLM & Kernel Orchestrator
 
 A terminal app (Go + Bubble Tea) for managing SSH servers and Firecracker microVMs on them.
 
 ```
-startup menu ─ Official Server ─┐
-              Self-hosted Servers ─┼─ log in (username + password + authenticator code) ─┐
-              Add Server           │                                          ├─ saved SSH servers ─ connect
-              Local Mode ──────────┴─ master password (local SQLite) ─────────┘        │
-                                                         ┌──────────────────────────────┤
-                                                    Main Server (terminal)     Firecracker (microVMs)
+main menu ─┬─ <saved account server> ─ log in (username + password + authenticator code) ─┐
+           ├─ Add Server  (adds an account server to this list)                           ├─ saved SSH servers ─ connect
+           └─ Local Mode ─ master password (local SQLite) ────────────────────────────────┘        │
+                                                         ┌─────────────────────────────────────────┤
+                                                    Main Server (terminal)              Firecracker (microVMs)
 ```
 
 ## Build
@@ -17,18 +16,18 @@ startup menu ─ Official Server ─┐
 go get modernc.org/sqlite@latest            # pure-Go SQLite driver, no CGO
 go get github.com/skip2/go-qrcode@latest    # QR code for the authenticator setup
 go mod tidy
-make test && make build
+make test && make build   # builds bin/hlko
 ```
 
-Flags: `--official-url`, `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`.
-`fc-launcher install [-dir ... -force]` installs Firecracker, the guest kernel and an Ubuntu OS template on the machine it runs on (root). The launcher uses it to install on a server.
+Flags: `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`.
+`hlko install [-dir ... -force]` installs Firecracker, the guest kernel and an Ubuntu OS template on the machine it runs on (root). The launcher uses it to install on a server.
 
 ## Security model
 
 - A random 256-bit **vault key** encrypts SSH passwords/private keys with AES-256-GCM (bound to the record id).
 - The vault key is stored only **wrapped** by a KEK derived from your password with Argon2id. Changing the password re-wraps the vault key; credentials are not re-encrypted.
 - Encryption and decryption happen on this machine, for both local storage (SQLite) and the account server.
-- Session cookies live only in memory and are dropped at exit (the app also signs out). No vault recovery.
+- Session cookies live only in memory and are dropped at exit (the app also signs out). There is no vault recovery for an account. In Local Mode a forgotten master password (minimum 6 characters) can be reset, which deletes everything saved under the old one.
 - SSH goes directly from this machine to your server. Host keys are pinned per saved server by SHA-256 fingerprint; an unknown key asks you, a changed key is refused.
 - Accounts have no email: a unique username, a password and a TOTP authenticator app (scan a QR code or type the key; backup codes are shown once). Login always needs the authenticator code.
 
@@ -53,7 +52,7 @@ Everything runs over the SSH connection; no agent is needed. OS templates live i
 ## Layout
 
 ```
-cmd/fc-launcher/        entrypoint, flags, `install` subcommand
+cmd/hlko/               entrypoint (binary: hlko), flags, `install` subcommand
 internal/vault/         Argon2id + AES-256-GCM envelope encryption
 internal/storage/       local SQLite (account servers, local vault, local SSH servers)
 internal/servers/       saved-server model, validation, credential encryption
@@ -63,5 +62,9 @@ internal/firecracker/   microVM manager + embedded provision/control/destroy scr
 internal/installer/     Firecracker / kernel / Ubuntu template installer
 internal/tui/           Bubble Tea screens
 ```
+
+While connecting (or any other wait), press esc twice to cancel.
+
+Data lives in `~/.local/share/hlko/` (it is moved there automatically from the old `fc-launcher` folder).
 
 Not implemented yet (architecture leaves room): folder sync, LLM sharing over SSH tunnels, multi-user collaboration, shared microVMs/terminals.

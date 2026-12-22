@@ -5,7 +5,7 @@ set -Eeuo pipefail
 
 VM_ID=$1 ACTION=$2 BASE_DIR=$3 FC_BIN=$4
 
-log() { printf '[fc-launcher] %s\n' "$*" >&2; }
+log() { printf '[hlko] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 trap 'rc=$?; log "ERROR: command failed (exit $rc) at line $LINENO: $BASH_COMMAND"' ERR
 

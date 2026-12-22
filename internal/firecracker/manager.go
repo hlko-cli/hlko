@@ -230,7 +230,7 @@ func (m *Manager) Install(ctx context.Context, binary []byte) error {
 	remoteArch := strings.TrimSpace(out)
 	want := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
 	if remoteArch != want {
-		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo fc-launcher install' on the server instead", remoteArch, runtime.GOARCH)
+		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo hlko install' on the server instead", remoteArch, runtime.GOARCH)
 	}
 	id, err := NewVMID()
 	if err != nil {

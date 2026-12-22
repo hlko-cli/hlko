@@ -1,0 +1,1007 @@
+diff -ruN a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+--- a/.github/workflows/ci.yml	2026-12-22 12:31:17.884746792 +0000
++++ b/.github/workflows/ci.yml	2026-12-22 12:33:34.731751726 +0000
+@@ -7,7 +7,7 @@
+       - uses: actions/checkout@v4
+       - uses: actions/setup-go@v5
+         with:
+-          go-version: "1.22"
++          go-version: "1.25"
+       - run: go vet ./...
+       - run: go test -race ./...
+-      - run: go build ./cmd/fc-launcher
++      - run: go build ./cmd/hlko
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-22 12:31:17.883491083 +0000
++++ b/Makefile	2026-12-22 12:33:34.731685297 +0000
+@@ -1,5 +1,5 @@
+-BINARY  := fc-launcher
+-PKG     := ./cmd/fc-launcher
++BINARY  := hlko
++PKG     := ./cmd/hlko
+ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+ LDFLAGS := -s -w -X main.version=$(VERSION)
+ 
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-22 12:31:31.549998419 +0000
++++ b/README.md	2026-12-22 12:33:34.732112786 +0000
+@@ -1,14 +1,13 @@
+-# fc-launcher
++# HLKO : Hybrid LLM & Kernel Orchestrator
+ 
+ A terminal app (Go + Bubble Tea) for managing SSH servers and Firecracker microVMs on them.
+ 
+ ```
+-startup menu ─ Official Server ─┐
+-              Self-hosted Servers ─┼─ log in (username + password + authenticator code) ─┐
+-              Add Server           │                                          ├─ saved SSH servers ─ connect
+-              Local Mode ──────────┴─ master password (local SQLite) ─────────┘        │
+-                                                         ┌──────────────────────────────┤
+-                                                    Main Server (terminal)     Firecracker (microVMs)
++main menu ─┬─ <saved account server> ─ log in (username + password + authenticator code) ─┐
++           ├─ Add Server  (adds an account server to this list)                           ├─ saved SSH servers ─ connect
++           └─ Local Mode ─ master password (local SQLite) ────────────────────────────────┘        │
++                                                         ┌─────────────────────────────────────────┤
++                                                    Main Server (terminal)              Firecracker (microVMs)
+ ```
+ 
+ ## Build
+@@ -17,18 +16,18 @@
+ go get modernc.org/sqlite@latest            # pure-Go SQLite driver, no CGO
+ go get github.com/skip2/go-qrcode@latest    # QR code for the authenticator setup
+ go mod tidy
+-make test && make build
++make test && make build   # builds bin/hlko
+ ```
+ 
+-Flags: `--official-url`, `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`.
+-`fc-launcher install [-dir ... -force]` installs Firecracker, the guest kernel and an Ubuntu OS template on the machine it runs on (root). The launcher uses it to install on a server.
++Flags: `--base-dir`, `--firecracker-bin`, `--boot-timeout`, `--version`.
++`hlko install [-dir ... -force]` installs Firecracker, the guest kernel and an Ubuntu OS template on the machine it runs on (root). The launcher uses it to install on a server.
+ 
+ ## Security model
+ 
+ - A random 256-bit **vault key** encrypts SSH passwords/private keys with AES-256-GCM (bound to the record id).
+ - The vault key is stored only **wrapped** by a KEK derived from your password with Argon2id. Changing the password re-wraps the vault key; credentials are not re-encrypted.
+ - Encryption and decryption happen on this machine, for both local storage (SQLite) and the account server.
+-- Session cookies live only in memory and are dropped at exit (the app also signs out). No vault recovery.
++- Session cookies live only in memory and are dropped at exit (the app also signs out). There is no vault recovery for an account. In Local Mode a forgotten master password (minimum 6 characters) can be reset, which deletes everything saved under the old one.
+ - SSH goes directly from this machine to your server. Host keys are pinned per saved server by SHA-256 fingerprint; an unknown key asks you, a changed key is refused.
+ - Accounts have no email: a unique username, a password and a TOTP authenticator app (scan a QR code or type the key; backup codes are shown once). Login always needs the authenticator code.
+ 
+@@ -53,7 +52,7 @@
+ ## Layout
+ 
+ ```
+-cmd/fc-launcher/        entrypoint, flags, `install` subcommand
++cmd/hlko/               entrypoint (binary: hlko), flags, `install` subcommand
+ internal/vault/         Argon2id + AES-256-GCM envelope encryption
+ internal/storage/       local SQLite (account servers, local vault, local SSH servers)
+ internal/servers/       saved-server model, validation, credential encryption
+@@ -64,4 +63,8 @@
+ internal/tui/           Bubble Tea screens
+ ```
+ 
++While connecting (or any other wait), press esc twice to cancel.
++
++Data lives in `~/.local/share/hlko/` (it is moved there automatically from the old `fc-launcher` folder).
++
+ Not implemented yet (architecture leaves room): folder sync, LLM sharing over SSH tunnels, multi-user collaboration, shared microVMs/terminals.
+diff -ruN a/cmd/fc-launcher/main.go b/cmd/fc-launcher/main.go
+--- a/cmd/fc-launcher/main.go	2026-12-22 12:31:17.886929982 +0000
++++ b/cmd/fc-launcher/main.go	2026-12-22 12:33:34.731617699 +0000
+@@ -1,5 +1,5 @@
+-// Command fc-launcher is a terminal application for managing SSH servers and
+-// Firecracker microVMs on them. Saved servers live in a local encrypted vault
++// Command hlko (HLKO: Hybrid LLM & Kernel Orchestrator) is a terminal
++// application for managing SSH servers and Firecracker microVMs on them. Saved servers live in a local encrypted vault
+ // (Local Mode) or on an account server; credentials are encrypted client-side.
+ package main
+ 
+@@ -37,7 +37,6 @@
+ 	}
+ 
+ 	var showVersion bool
+-	flag.StringVar(&cfg.OfficialServerURL, "official-url", cfg.OfficialServerURL, "account server behind the \"Official Server\" menu entry")
+ 	flag.StringVar(&cfg.BaseDir, "base-dir", cfg.BaseDir, "directory on the SSH server holding vmlinux, OS templates and per-VM state")
+ 	flag.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "path to the firecracker binary on the host")
+ 	flag.DurationVar(&cfg.BootTimeout, "boot-timeout", cfg.BootTimeout, "how long to wait for the microVM's sshd")
+@@ -45,7 +44,7 @@
+ 	flag.Parse()
+ 
+ 	if showVersion {
+-		fmt.Println("fc-launcher", version)
++		fmt.Println("hlko", version)
+ 		return 0
+ 	}
+ 	if err := cfg.Validate(); err != nil {
+@@ -53,6 +52,10 @@
+ 		return 2
+ 	}
+ 
++	if err := config.MigrateLegacy(cfg); err != nil {
++		fmt.Fprintln(os.Stderr, "warning: could not move data from the old fc-launcher folder:", err)
++	}
++
+ 	log, closeLog, err := logging.New(cfg.LogPath)
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "error:", err)
+@@ -80,7 +83,7 @@
+ 	return 0
+ }
+ 
+-// runInstall implements `fc-launcher install`: it installs Firecracker, the
++// runInstall implements `hlko install`: it installs Firecracker, the
+ // guest kernel and the Ubuntu root filesystem on this machine. Needs root.
+ func runInstall(args []string) int {
+ 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+diff -ruN a/internal/api/client.go b/internal/api/client.go
+--- a/internal/api/client.go	2026-12-22 12:32:38.770615139 +0000
++++ b/internal/api/client.go	2026-12-22 12:33:34.731889996 +0000
+@@ -1,7 +1,7 @@
+ 		return err
+ 	}
+ 	req.Header.Set("Accept", "application/json")
+-	req.Header.Set("User-Agent", "fc-launcher")
++	req.Header.Set("User-Agent", "hlko")
+ 	// Better Auth rejects cookie-bearing requests without an Origin header.
+ 	req.Header.Set("Origin", c.base.Scheme+"://"+c.base.Host)
+ 	if in != nil {
+@@ -21,7 +21,7 @@
+ 		TotpURI     string   `json:"totpURI"`
+ 		BackupCodes []string `json:"backupCodes"`
+ 	}
+-	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "fc-launcher"}, &res); err != nil {
++	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "HLKO"}, &res); err != nil {
+ 		return nil, err
+ 	}
+ 	secret := ""
+diff -ruN a/internal/config/config.go b/internal/config/config.go
+--- a/internal/config/config.go	2026-12-22 12:31:17.885901592 +0000
++++ b/internal/config/config.go	2026-12-22 12:33:34.731481340 +0000
+@@ -12,7 +12,10 @@
+ // public key. The base rootfs must permit key-based root login.
+ const GuestUser = "root"
+ 
+-const appName = "fc-launcher"
++const appName = "hlko"
++
++// legacyAppName is the name data was stored under before the rename to HLKO.
++const legacyAppName = "fc-launcher"
+ 
+ // Config is the application configuration.
+ type Config struct {
+@@ -30,9 +33,6 @@
+ 	DataDir        string // generated keys live under DataDir/keys/<vm-id>/
+ 	LogPath        string
+ 	DBPath         string // SQLite: account servers, local-mode vault and servers
+-
+-	// OfficialServerURL is the account server behind the "Official Server" menu entry.
+-	OfficialServerURL string
+ }
+ 
+ // Default returns the default configuration.
+@@ -52,11 +52,34 @@
+ 		DataDir:        dataDir,
+ 		LogPath:        filepath.Join(dataDir, appName+".log"),
+ 		DBPath:         filepath.Join(dataDir, appName+".db"),
+-
+-		OfficialServerURL: "https://accounts.fc-launcher.example",
+ 	}, nil
+ }
+ 
++// MigrateLegacy moves data stored by the old "fc-launcher" build (saved
++// servers, vault, keys, log) to the HLKO data directory. It does nothing if
++// the new directory already exists or there is no old one.
++func MigrateLegacy(c Config) error {
++	legacyDir := filepath.Join(filepath.Dir(c.DataDir), legacyAppName)
++	if _, err := os.Stat(c.DataDir); err == nil {
++		return nil
++	}
++	if _, err := os.Stat(legacyDir); err != nil {
++		return nil
++	}
++	if err := os.Rename(legacyDir, c.DataDir); err != nil {
++		return err
++	}
++	for _, ext := range []string{".db", ".log"} {
++		old := filepath.Join(c.DataDir, legacyAppName+ext)
++		if _, err := os.Stat(old); err == nil {
++			if err := os.Rename(old, filepath.Join(c.DataDir, appName+ext)); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
+ // Validate reports configuration problems.
+ func (c Config) Validate() error {
+ 	var errs []error
+diff -ruN a/internal/config/config_test.go b/internal/config/config_test.go
+--- a/internal/config/config_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/internal/config/config_test.go	2026-12-22 12:33:34.731548796 +0000
+@@ -0,0 +1,40 @@
++package config
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestMigrateLegacy(t *testing.T) {
++	base := t.TempDir()
++	t.Setenv("XDG_DATA_HOME", base)
++	c, err := Default()
++	if err != nil {
++		t.Fatal(err)
++	}
++	legacy := filepath.Join(base, legacyAppName)
++	if err := os.MkdirAll(filepath.Join(legacy, "keys"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(legacy, legacyAppName+".db"), []byte("db"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if err := MigrateLegacy(c); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(c.DBPath); err != nil {
++		t.Fatalf("database was not moved to %s: %v", c.DBPath, err)
++	}
++	if _, err := os.Stat(filepath.Join(c.DataDir, "keys")); err != nil {
++		t.Fatal("keys directory was not moved")
++	}
++	if _, err := os.Stat(legacy); err == nil {
++		t.Fatal("old directory should be gone")
++	}
++	// Running again, or with the new directory present, is a no-op.
++	if err := MigrateLegacy(c); err != nil {
++		t.Fatal(err)
++	}
++}
+diff -ruN a/internal/firecracker/manager.go b/internal/firecracker/manager.go
+--- a/internal/firecracker/manager.go	2026-12-22 12:32:38.767801623 +0000
++++ b/internal/firecracker/manager.go	2026-12-22 12:33:34.731950795 +0000
+@@ -1,7 +1,7 @@
+ 	remoteArch := strings.TrimSpace(out)
+ 	want := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+ 	if remoteArch != want {
+-		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo fc-launcher install' on the server instead", remoteArch, runtime.GOARCH)
++		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo hlko install' on the server instead", remoteArch, runtime.GOARCH)
+ 	}
+ 	id, err := NewVMID()
+ 	if err != nil {
+diff -ruN a/internal/firecracker/scripts/provision.sh b/internal/firecracker/scripts/provision.sh
+--- a/internal/firecracker/scripts/provision.sh	2026-12-22 12:32:38.773272348 +0000
++++ b/internal/firecracker/scripts/provision.sh	2026-12-22 12:33:34.732014482 +0000
+@@ -1,7 +1,7 @@
+ for t in ip mount umount truncate flock stat install; do
+   command -v "$t" >/dev/null || die "missing tool: $t"
+ done
+-[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: fc-launcher install)"
++[ -f "$KERNEL" ] || die "kernel image missing: $KERNEL (run: hlko install)"
+ 
+ # Base root filesystem for the chosen template: a directory tree (the disk is built at
+ # exactly the requested size) or, for older installs, a fixed-size image that is
+@@ -20,7 +20,7 @@
+   for t in cp e2fsck resize2fs; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+   min_mib=$(( ($(stat -c %s "$BASE_ROOTFS") + 1048575) / 1048576 ))
+ else
+-  die "OS template '$TEMPLATE' not found under $BASE_DIR (run: fc-launcher install)"
++  die "OS template '$TEMPLATE' not found under $BASE_DIR (run: hlko install)"
+ fi
+ [[ $min_mib =~ ^[0-9]+$ ]] || die "invalid minimum disk size '$min_mib'"
+ [ "$DISK_MIB" -ge "$min_mib" ] || die "disk (${DISK_MIB} MiB) is smaller than the minimum for this image (${min_mib} MiB)"
+diff -ruN a/internal/sshx/client.go b/internal/sshx/client.go
+--- a/internal/sshx/client.go	2026-12-22 12:32:16.961843491 +0000
++++ b/internal/sshx/client.go	2026-12-22 12:33:34.731817965 +0000
+@@ -5,16 +5,40 @@
+ 		return nil, fmt.Errorf("connect to %s: %w", addr, err)
+ 	}
+ 	_ = nc.SetDeadline(time.Now().Add(timeout)) // bound the handshake
+-	sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
+-	if err != nil {
++	// Run the handshake in the background so that cancelling ctx (the user
++	// pressing esc twice while connecting) stops the wait at once.
++	type handshake struct {
++		sc    ssh.Conn
++		chans <-chan ssh.NewChannel
++		reqs  <-chan *ssh.Request
++		err   error
++	}
++	done := make(chan handshake, 1)
++	go func() {
++		sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
++		done <- handshake{sc, chans, reqs, err}
++	}()
++	var hs handshake
++	select {
++	case <-ctx.Done():
++		nc.Close()
++		go func() { // a handshake that finished anyway must not leak its connection
++			if h := <-done; h.err == nil {
++				h.sc.Close()
++			}
++		}()
++		return nil, ctx.Err()
++	case hs = <-done:
++	}
++	if hs.err != nil {
+ 		nc.Close()
+ 		if hkErr != nil {
+ 			return nil, hkErr
+ 		}
+-		return nil, fmt.Errorf("ssh handshake with %s: %w", addr, err)
++		return nil, fmt.Errorf("ssh handshake with %s: %w", addr, hs.err)
+ 	}
+ 	_ = nc.SetDeadline(time.Time{})
+-	return &Client{conn: ssh.NewClient(sc, chans, reqs)}, nil
++	return &Client{conn: ssh.NewClient(hs.sc, hs.chans, hs.reqs)}, nil
+ }
+ 
+ // Dial opens a direct-tcpip channel through the host to addr.
+diff -ruN a/internal/tui/commands.go b/internal/tui/commands.go
+--- a/internal/tui/commands.go	2026-12-22 05:34:16.322997132 +0000
++++ b/internal/tui/commands.go	2026-12-22 12:33:34.731218040 +0000
+@@ -35,13 +35,16 @@
+ func (m *Model) addAccountServerCmd(name, url string) tea.Cmd {
+ 	ctx, db := m.ctx, m.db
+ 	return func() tea.Msg {
+-		return accountServerSavedMsg{db.AddAccountServer(ctx, storage.AccountServer{Name: name, URL: url})}
++		err := db.AddAccountServer(ctx, storage.AccountServer{Name: name, URL: url})
++		return accountServerSavedMsg{err: err, notice: "Added " + name + "."}
+ 	}
+ }
+ 
+ func (m *Model) deleteAccountServerCmd(url string) tea.Cmd {
+ 	ctx, db := m.ctx, m.db
+-	return func() tea.Msg { return accountServerSavedMsg{db.DeleteAccountServer(ctx, url)} }
++	return func() tea.Msg {
++		return accountServerSavedMsg{err: db.DeleteAccountServer(ctx, url), notice: "Server removed."}
++	}
+ }
+ 
+ // ---- account authentication ----
+@@ -360,7 +363,7 @@
+ func (m *Model) keygenCmd(e *vmEntry) tea.Cmd {
+ 	id, dir := e.id, m.keyDir(e.id)
+ 	return func() tea.Msg {
+-		kp, err := keygen.Generate(dir, "fc-launcher-"+id)
++		kp, err := keygen.Generate(dir, "hlko-"+id)
+ 		if err != nil {
+ 			return stepFailedMsg{id, err}
+ 		}
+diff -ruN a/internal/tui/messages.go b/internal/tui/messages.go
+--- a/internal/tui/messages.go	2026-12-22 05:33:46.805878901 +0000
++++ b/internal/tui/messages.go	2026-12-22 12:33:34.731127182 +0000
+@@ -18,7 +18,10 @@
+ 	err  error
+ }
+ 
+-type accountServerSavedMsg struct{ err error }
++type accountServerSavedMsg struct {
++	err    error
++	notice string
++}
+ 
+ // registerDoneMsg: the account exists and authenticator setup has started.
+ type registerDoneMsg struct {
+diff -ruN a/internal/tui/model.go b/internal/tui/model.go
+--- a/internal/tui/model.go	2026-12-22 05:33:01.395468102 +0000
++++ b/internal/tui/model.go	2026-12-22 12:33:34.730990456 +0000
+@@ -3,6 +3,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"log/slog"
+ 	"os"
+@@ -26,8 +27,7 @@
+ type screen int
+ 
+ const (
+-	scStartup       screen = iota // Official / Self-hosted / Add Server / Local Mode
+-	scAccountList                 // saved self-hosted account servers
++	scStartup       screen = iota // main menu: saved account servers, Add Server, Local Mode
+ 	scAddAccount                  // form: name + address
+ 	scAuthMenu                    // Log in / Register
+ 	scRegister                    // form
+@@ -64,11 +64,15 @@
+ 
+ // Model is the root Bubble Tea model.
+ type Model struct {
+-	ctx    context.Context
+-	cancel context.CancelFunc
+-	cfg    config.Config
+-	log    *slog.Logger
+-	db     *storage.DB
++	ctx      context.Context // context for new commands: the app's, or the running operation's
++	appCtx   context.Context
++	cancel   context.CancelFunc
++	opCancel context.CancelFunc // cancels the running operation (esc twice)
++	opGen    int                // changes whenever an operation starts or is cancelled
++	escAt    time.Time          // when esc was pressed once on the busy screen
++	cfg      config.Config
++	log      *slog.Logger
++	db       *storage.DB
+ 
+ 	screen        screen
+ 	width, height int
+@@ -78,12 +82,12 @@
+ 	busyLabel     string
+ 	busyReturn    screen // where to go if the busy operation fails
+ 
+-	f       form
+-	menuSel int
+-	confirm string // pending destructive action (id / url / "install"); the next key answers it
++	f        form
++	menuSel  int    // selection in the account log-in menu
++	startSel int    // selection in the main menu
++	confirm  string // pending destructive action (id / url / "install"); the next key answers it
+ 
+ 	accountServers []storage.AccountServer
+-	acctSel        int
+ 	acct           *accountSession // nil in local mode
+ 	sessions       map[string]*accountSession
+ 	local          bool
+@@ -117,14 +121,47 @@
+ func New(ctx context.Context, cfg config.Config, log *slog.Logger, db *storage.DB) *Model {
+ 	ctx, cancel := context.WithCancel(ctx)
+ 	sp := spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(styleAccent))
+-	return &Model{ctx: ctx, cancel: cancel, cfg: cfg, log: log, db: db, spinner: sp, sessions: map[string]*accountSession{}}
++	return &Model{ctx: ctx, appCtx: ctx, cancel: cancel, cfg: cfg, log: log, db: db, spinner: sp, sessions: map[string]*accountSession{}}
+ }
+ 
+ // Init implements tea.Model.
+-func (m *Model) Init() tea.Cmd { return textinput.Blink }
++func (m *Model) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.accountServersCmd()) }
++
++// opResult carries the result of a cancellable operation together with the
++// generation it started in, so a result that arrives after the user cancelled
++// can be recognised and dropped.
++type opResult struct {
++	gen int
++	msg tea.Msg
++}
+ 
+ // Update implements tea.Model.
+ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
++	if r, ok := msg.(opResult); ok {
++		if r.gen != m.opGen { // cancelled, or superseded by a newer operation
++			m.discard(r.msg)
++			return m, nil
++		}
++		msg = r.msg
++	}
++	model, cmd := m.update(msg)
++	if m.screen != scBusy {
++		m.ctx = m.appCtx // later commands are not tied to the finished operation
++	}
++	return model, cmd
++}
++
++// discard releases what a dropped result holds.
++func (m *Model) discard(msg tea.Msg) {
++	switch r := msg.(type) {
++	case sshConnectedMsg:
++		_ = r.client.Close()
++	case unlockedMsg:
++		vault.Zero(r.key)
++	}
++}
++
++func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 	switch msg := msg.(type) {
+ 	case tea.WindowSizeMsg:
+ 		m.width, m.height = msg.Width, msg.Height
+@@ -159,15 +196,57 @@
+ 	return false
+ }
+ 
+-// goBusy shows a spinner; ret is where a failure returns to.
++// goBusy shows a spinner; ret is where a failure or a cancel returns to. It
++// gives new commands a context of their own that esc-esc can cancel.
+ func (m *Model) goBusy(label string, ret screen) tea.Cmd {
++	if m.opCancel != nil {
++		m.opCancel()
++	}
++	m.opGen++
++	m.ctx, m.opCancel = context.WithCancel(m.appCtx)
+ 	m.screen, m.busyLabel, m.busyReturn = scBusy, label, ret
+-	m.errMsg, m.notice = "", ""
++	m.errMsg, m.notice, m.escAt = "", "", time.Time{}
+ 	return m.spinner.Tick
+ }
+ 
++// busyBatch shows the spinner and runs build()'s command as a cancellable
++// operation. build runs after the operation's context exists, so the command
++// it creates is cancelled by it.
++func (m *Model) busyBatch(label string, ret screen, build func() tea.Cmd) tea.Cmd {
++	spin := m.goBusy(label, ret)
++	gen, cmd := m.opGen, build()
++	return tea.Batch(spin, func() tea.Msg { return opResult{gen: gen, msg: cmd()} })
++}
++
++// keysBusy: pressing esc twice within three seconds cancels the running operation.
++func (m *Model) keysBusy(msg tea.Msg) (tea.Model, tea.Cmd) {
++	k, ok := msg.(tea.KeyMsg)
++	if !ok || k.String() != "esc" {
++		return m, nil
++	}
++	if !m.escAt.IsZero() && time.Since(m.escAt) < 3*time.Second {
++		if m.opCancel != nil {
++			m.opCancel()
++		}
++		m.opGen++ // anything the cancelled operation still returns is dropped
++		m.ctx, m.escAt = m.appCtx, time.Time{}
++		m.screen, m.notice, m.errMsg = m.busyReturn, "", "Cancelled."
++		return m, nil
++	}
++	m.escAt = time.Now()
++	return m, nil
++}
++
+ func (m *Model) fail(ret screen, err error) {
+-	m.screen, m.errMsg, m.notice = ret, err.Error(), ""
++	m.screen, m.errMsg, m.notice = ret, errText(err), ""
++}
++
++// errText is the message shown for err; a cancelled operation just says so.
++func errText(err error) string {
++	if errors.Is(err, context.Canceled) {
++		return "Cancelled."
++	}
++	return err.Error()
+ }
+ 
+ // shutdown cancels work, closes connections, signs out of every account
+@@ -207,7 +286,7 @@
+ 			return nil, true
+ 		}
+ 		m.accountServers = msg.list
+-		m.acctSel = min(m.acctSel, max(len(msg.list)-1, 0))
++		m.startSel = min(m.startSel, len(msg.list)+1)
+ 		return nil, true
+ 
+ 	case accountServerSavedMsg:
+@@ -215,7 +294,7 @@
+ 			m.fail(m.busyReturn, msg.err)
+ 			return nil, true
+ 		}
+-		m.screen = scAccountList
++		m.screen, m.notice = scStartup, msg.notice
+ 		return m.accountServersCmd(), true
+ 
+ 	case registerDoneMsg:
+@@ -461,7 +540,7 @@
+ 		case m.acct != nil && m.pending.username != "": // a fresh login failed after the code step
+ 			m.totp = nil
+ 			m.openLogin(m.pending.username)
+-			m.errMsg = msg.err.Error()
++			m.errMsg = errText(msg.err)
+ 			return textinput.Blink
+ 		case m.acct != nil: // resuming a retained session failed: it expired
+ 			delete(m.sessions, m.acct.url)
+@@ -498,7 +577,7 @@
+ 
+ func (m *Model) openMasterCreate() {
+ 	m.openForm(scMaster, []field{
+-		{label: "Create a master password (protects your saved SSH credentials)", password: true},
++		{label: fmt.Sprintf("Create a master password (at least %d characters)", minMasterPassword), password: true},
+ 		{label: "Confirm master password", password: true},
+ 	})
+ 	m.notice = "There is no way to recover this password if you forget it."
+@@ -601,8 +680,8 @@
+ 	switch m.screen {
+ 	case scStartup:
+ 		return m.keysStartup(msg)
+-	case scAccountList:
+-		return m.keysAccountList(msg)
++	case scBusy:
++		return m.keysBusy(msg)
+ 	case scAuthMenu:
+ 		return m.keysAuthMenu(msg)
+ 	case scSaved:
+@@ -698,7 +777,7 @@
+ 			m.errMsg = "Enter the code from your authenticator app."
+ 			return m, nil
+ 		}
+-		return m, tea.Batch(m.goBusy("Signing in and unlocking your vault…", m.screen), m.loginFinishCmd(code))
++		return m, m.busyBatch("Signing in and unlocking your vault…", m.screen, func() tea.Cmd { return m.loginFinishCmd(code) })
+ 	case scMaster:
+ 		return m.submitMaster()
+ 	case scResetConfirm:
+@@ -706,14 +785,14 @@
+ 			m.errMsg = "Type RESET in capital letters to confirm, or press esc to go back."
+ 			return m, nil
+ 		}
+-		return m, tea.Batch(m.goBusy("Deleting local data…", scResetConfirm), m.resetLocalCmd())
++		return m, m.busyBatch("Deleting local data…", scResetConfirm, func() tea.Cmd { return m.resetLocalCmd() })
+ 	case scServerForm:
+ 		return m.submitServerForm()
+ 	case scChangePw:
+ 		return m.submitChangePw()
+ 	case scSudo:
+ 		m.mgr.SetSudoPassword(m.f.value(0))
+-		return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
++		return m, m.busyBatch("Checking the server…", scRemote, func() tea.Cmd { return m.fcBootstrapCmd() })
+ 	case scNewVM:
+ 		return m.submitNewVM()
+ 	}
+@@ -722,35 +801,55 @@
+ 
+ // ---- startup / account servers ----------------------------------------------
+ 
+-var startupItems = []string{"Official Server", "Self-hosted Servers", "Add Server", "Local Mode"}
++// startupLabels lists the main menu: every saved account server, then Add Server and Local Mode.
++func (m *Model) startupLabels() []string {
++	out := make([]string, 0, len(m.accountServers)+2)
++	for _, a := range m.accountServers {
++		out = append(out, a.Name+"   "+a.URL)
++	}
++	return append(out, "Add Server", "Local Mode")
++}
+ 
+ func (m *Model) keysStartup(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 	k, ok := msg.(tea.KeyMsg)
+ 	if !ok {
+ 		return m, nil
+ 	}
+-	m.errMsg = ""
++	if m.confirm != "" { // removing a saved account server: only "y" proceeds
++		url := m.confirm
++		m.confirm = ""
++		if k.String() == "y" {
++			return m, m.busyBatch("Removing…", scStartup, func() tea.Cmd { return m.deleteAccountServerCmd(url) })
++		}
++		return m, nil
++	}
++	m.errMsg, m.notice = "", ""
++	n := len(m.accountServers) + 2
+ 	switch s := k.String(); s {
+ 	case "up", "k", "down", "j":
+-		moveSel(s, &m.menuSel, len(startupItems))
+-	case "1", "2", "3", "4":
+-		return m.startupChoose(int(s[0] - '1'))
++		moveSel(s, &m.startSel, n)
+ 	case "enter":
+-		return m.startupChoose(m.menuSel)
++		return m.startupChoose(m.startSel)
++	case "d":
++		if m.startSel < len(m.accountServers) {
++			m.confirm = m.accountServers[m.startSel].URL
++		}
+ 	case "q", "esc":
+ 		return m, m.shutdown()
++	default:
++		if len(s) == 1 && s[0] >= '1' && s[0] <= '9' && int(s[0]-'1') < n {
++			return m.startupChoose(int(s[0] - '1'))
++		}
+ 	}
+ 	return m, nil
+ }
+ 
+ func (m *Model) startupChoose(i int) (tea.Model, tea.Cmd) {
+-	switch i {
+-	case 0:
+-		return m.openAccount("Official Server", m.cfg.OfficialServerURL)
+-	case 1:
+-		m.screen, m.acctSel = scAccountList, 0
+-		return m, m.accountServersCmd()
+-	case 2:
++	switch {
++	case i < len(m.accountServers):
++		a := m.accountServers[i]
++		return m.openAccount(a.Name, a.URL)
++	case i == len(m.accountServers):
+ 		m.openForm(scAddAccount, []field{
+ 			{label: "Name", placeholder: "my account server"},
+ 			{label: "IP address or URL", placeholder: "accounts.example.com   or   203.0.113.5:3000"},
+@@ -758,14 +857,14 @@
+ 		return m, textinput.Blink
+ 	default:
+ 		m.local = true
+-		return m, tea.Batch(m.goBusy("Opening the local vault…", scStartup), m.localVaultCmd())
++		return m, m.busyBatch("Opening the local vault…", scStartup, func() tea.Cmd { return m.localVaultCmd() })
+ 	}
+ }
+ 
+ func (m *Model) openAccount(name, url string) (tea.Model, tea.Cmd) {
+ 	if s := m.sessions[url]; s != nil { // signed in earlier in this app run
+ 		m.acct = s
+-		return m, tea.Batch(m.goBusy("Loading your servers…", scStartup), m.resumeCmd(s))
++		return m, m.busyBatch("Loading your servers…", scStartup, func() tea.Cmd { return m.resumeCmd(s) })
+ 	}
+ 	c, err := api.New(url)
+ 	if err != nil {
+@@ -777,38 +876,6 @@
+ 	return m, nil
+ }
+ 
+-func (m *Model) keysAccountList(msg tea.Msg) (tea.Model, tea.Cmd) {
+-	k, ok := msg.(tea.KeyMsg)
+-	if !ok {
+-		return m, nil
+-	}
+-	if m.confirm != "" {
+-		url := m.confirm
+-		m.confirm = ""
+-		if k.String() == "y" {
+-			return m, tea.Batch(m.goBusy("Removing…", scAccountList), m.deleteAccountServerCmd(url))
+-		}
+-		return m, nil
+-	}
+-	m.errMsg, m.notice = "", ""
+-	switch s := k.String(); s {
+-	case "up", "k", "down", "j":
+-		moveSel(s, &m.acctSel, len(m.accountServers))
+-	case "enter":
+-		if m.acctSel < len(m.accountServers) {
+-			a := m.accountServers[m.acctSel]
+-			return m.openAccount(a.Name, a.URL)
+-		}
+-	case "d":
+-		if m.acctSel < len(m.accountServers) {
+-			m.confirm = m.accountServers[m.acctSel].URL
+-		}
+-	case "esc", "q":
+-		m.screen = scStartup
+-	}
+-	return m, nil
+-}
+-
+ func (m *Model) submitAddAccount() (tea.Model, tea.Cmd) {
+ 	name := m.f.text(0)
+ 	if name == "" {
+@@ -820,11 +887,23 @@
+ 		m.errMsg = err.Error()
+ 		return m, nil
+ 	}
+-	return m, tea.Batch(m.goBusy("Saving…", scAddAccount), m.addAccountServerCmd(name, url))
++	return m, m.busyBatch("Saving…", scAddAccount, func() tea.Cmd { return m.addAccountServerCmd(name, url) })
+ }
+ 
+ // ---- account auth -------------------------------------------------------------
+ 
++// minMasterPassword is the shortest allowed Local Mode master password.
++const minMasterPassword = 6
++
++// minPasswordLen is the shortest allowed password: 6 for the local master
++// password, 10 for account passwords (what the account server enforces).
++func (m *Model) minPasswordLen() int {
++	if m.acct == nil {
++		return minMasterPassword
++	}
++	return 10
++}
++
+ var authItems = []string{"Log in", "Register", "Back"}
+ 
+ func (m *Model) keysAuthMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
+@@ -886,7 +965,7 @@
+ 		m.errMsg = "The passwords do not match."
+ 	default:
+ 		m.pending = pendingAuth{username: user, password: pw}
+-		return m, tea.Batch(m.goBusy("Creating your account…", scRegister), m.registerCmd(user, pw))
++		return m, m.busyBatch("Creating your account…", scRegister, func() tea.Cmd { return m.registerCmd(user, pw) })
+ 	}
+ 	return m, nil
+ }
+@@ -898,7 +977,7 @@
+ 		return m, nil
+ 	}
+ 	m.pending = pendingAuth{username: user, password: pw, keep: m.f.value(2) == "yes"}
+-	return m, tea.Batch(m.goBusy("Checking your password…", scLogin), m.loginPasswordCmd(user, pw))
++	return m, m.busyBatch("Checking your password…", scLogin, func() tea.Cmd { return m.loginPasswordCmd(user, pw) })
+ }
+ 
+ func (m *Model) submitMaster() (tea.Model, tea.Cmd) {
+@@ -908,8 +987,8 @@
+ 		return m, nil
+ 	}
+ 	if m.masterCreate {
+-		if len(pw) < 10 {
+-			m.errMsg = "The master password must be at least 10 characters."
++		if len(pw) < minMasterPassword {
++			m.errMsg = fmt.Sprintf("The master password must be at least %d characters.", minMasterPassword)
+ 			return m, nil
+ 		}
+ 		if pw != m.f.value(1) {
+@@ -917,7 +996,7 @@
+ 			return m, nil
+ 		}
+ 	}
+-	return m, tea.Batch(m.goBusy("Unlocking…", scMaster), m.localUnlockCmd(pw, m.masterCreate))
++	return m, m.busyBatch("Unlocking…", scMaster, func() tea.Cmd { return m.localUnlockCmd(pw, m.masterCreate) })
+ }
+ 
+ func (m *Model) submitChangePw() (tea.Model, tea.Cmd) {
+@@ -925,12 +1004,12 @@
+ 	switch {
+ 	case cur == "":
+ 		m.errMsg = "Enter your current password."
+-	case len(next) < 10:
+-		m.errMsg = "The new password must be at least 10 characters."
++	case len(next) < m.minPasswordLen():
++		m.errMsg = fmt.Sprintf("The new password must be at least %d characters.", m.minPasswordLen())
+ 	case next != m.f.value(2):
+ 		m.errMsg = "The new passwords do not match."
+ 	default:
+-		return m, tea.Batch(m.goBusy("Re-encrypting your vault…", scChangePw), m.changePasswordCmd(cur, next))
++		return m, m.busyBatch("Re-encrypting your vault…", scChangePw, func() tea.Cmd { return m.changePasswordCmd(cur, next) })
+ 	}
+ 	return m, nil
+ }
+@@ -946,7 +1025,7 @@
+ 		id := m.confirm
+ 		m.confirm = ""
+ 		if k.String() == "y" {
+-			return m, tea.Batch(m.goBusy("Deleting…", scSaved), m.deleteServerCmd(id))
++			return m, m.busyBatch("Deleting…", scSaved, func() tea.Cmd { return m.deleteServerCmd(id) })
+ 		}
+ 		return m, nil
+ 	}
+@@ -960,7 +1039,7 @@
+ 		moveSel(s, &m.sel, len(m.records))
+ 	case "enter":
+ 		if rec != nil {
+-			return m, tea.Batch(m.goBusy("Connecting to "+rec.Name+"…", scSaved), m.sshConnectCmd(*rec, ""))
++			return m, m.busyBatch("Connecting to "+rec.Name+"…", scSaved, func() tea.Cmd { return m.sshConnectCmd(*rec, "") })
+ 		}
+ 	case "n":
+ 		m.openServerForm(nil)
+@@ -978,7 +1057,7 @@
+ 	case "p":
+ 		m.openForm(scChangePw, []field{
+ 			{label: "Current password", password: true},
+-			{label: "New password (at least 10 characters)", password: true},
++			{label: fmt.Sprintf("New password (at least %d characters)", m.minPasswordLen()), password: true},
+ 			{label: "Confirm new password", password: true},
+ 		})
+ 		return m, textinput.Blink
+@@ -1059,7 +1138,7 @@
+ 		}
+ 		secret = string(pem)
+ 	}
+-	return m, tea.Batch(m.goBusy("Saving…", scServerForm), m.saveServerCmd(servers.Server{Record: rec, Secret: secret}))
++	return m, m.busyBatch("Saving…", scServerForm, func() tea.Cmd { return m.saveServerCmd(servers.Server{Record: rec, Secret: secret}) })
+ }
+ 
+ func (m *Model) keysFingerprint(msg tea.Msg) (tea.Model, tea.Cmd) {
+@@ -1071,7 +1150,7 @@
+ 	switch k.String() {
+ 	case "y":
+ 		if !changed { // a changed key is never accepted from here
+-			return m, tea.Batch(m.goBusy("Connecting…", scSaved), m.sshConnectCmd(m.hostKeySrv.Record, m.hostKey.Fingerprint))
++			return m, m.busyBatch("Connecting…", scSaved, func() tea.Cmd { return m.sshConnectCmd(m.hostKeySrv.Record, m.hostKey.Fingerprint) })
+ 		}
+ 	case "n", "esc", "q", "enter":
+ 		m.screen = scSaved
+@@ -1101,7 +1180,7 @@
+ 			}
+ 			m.mgr = firecracker.NewManager(m.client, m.cfg, sudoPw, m.log)
+ 			m.sudoPrompted = false
+-			return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
++			return m, m.busyBatch("Checking the server…", scRemote, func() tea.Cmd { return m.fcBootstrapCmd() })
+ 		default:
+ 			return m, m.disconnect()
+ 		}
+@@ -1145,7 +1224,7 @@
+ 			return m, nil
+ 		}
+ 		if c == "install" {
+-			return m, tea.Batch(m.goBusy("Installing Firecracker on the server (this can take several minutes)…", scFirecracker), m.installCmd())
++			return m, m.busyBatch("Installing Firecracker on the server (this can take several minutes)…", scFirecracker, func() tea.Cmd { return m.installCmd() })
+ 		}
+ 		if e := m.entry(c); e != nil && !e.busy() {
+ 			e.state, e.err = vmDestroying, ""
+@@ -1167,7 +1246,7 @@
+ 				return m, nil
+ 			}
+ 		}
+-		return m, tea.Batch(m.goBusy("Reading the server's resources…", scFirecracker), m.fcRefreshCmd(true))
++		return m, m.busyBatch("Reading the server's resources…", scFirecracker, func() tea.Cmd { return m.fcRefreshCmd(true) })
+ 	case "i":
+ 		if m.statusKnown && len(m.status.Missing()) == 0 && len(m.templates) > 0 {
+ 			m.notice = "Firecracker, the kernel and an OS template are already installed."
+diff -ruN a/internal/tui/view.go b/internal/tui/view.go
+--- a/internal/tui/view.go	2026-12-22 05:33:46.804952841 +0000
++++ b/internal/tui/view.go	2026-12-22 12:33:34.731364960 +0000
+@@ -4,9 +4,9 @@
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/charmbracelet/lipgloss"
+-
+ )
+ 
+ var (
+@@ -26,8 +26,6 @@
+ 		return m.dashboardView()
+ 	case scSaved:
+ 		return m.savedView()
+-	case scAccountList:
+-		return m.accountListView()
+ 	}
+ 	return m.centered(m.dialogBody())
+ }
+@@ -69,7 +67,7 @@
+ // dialogBody renders the centered dialogs: menus, forms, prompts, spinner.
+ func (m *Model) dialogBody() string {
+ 	var b strings.Builder
+-	b.WriteString(styleTitle.Render("Firecracker microVM Launcher") + "\n")
++	b.WriteString(styleTitle.Render("HLKO : Hybrid LLM & Kernel Orchestrator") + "\n")
+ 	sub := func(s string) { b.WriteString(styleSubtitle.Render(s) + "\n\n") }
+ 	notice := func() {
+ 		if m.notice != "" {
+@@ -83,15 +81,22 @@
+ 	switch m.screen {
+ 	case scStartup:
+ 		sub("Manage SSH servers and Firecracker microVMs")
+-		b.WriteString(m.menu(startupItems, m.menuSel))
++		b.WriteString(m.menu(m.startupLabels(), m.startSel))
+ 		notice()
+-		help("↑/↓ or 1-4 choose  •  enter select  •  q quit")
++		if m.confirm != "" {
++			b.WriteString(styleErr.Render("Remove this account server from the list? Press y to confirm, any other key to cancel.") + "\n")
++		}
++		if len(m.accountServers) > 0 {
++			help("↑/↓ choose  •  enter select  •  d remove a server  •  q quit")
++		} else {
++			help("↑/↓ choose  •  enter select  •  q quit")
++		}
+ 	case scAuthMenu:
+ 		sub(m.acct.name + "  ·  " + m.acct.url)
+ 		b.WriteString(m.menu(authItems, m.menuSel))
+ 		help("↑/↓ or 1-3 choose  •  enter select  •  esc back")
+ 	case scAddAccount:
+-		sub("Add a self-hosted account server")
++		sub("Add an account server")
+ 		b.WriteString(m.f.view() + "\n")
+ 		notice()
+ 		help(formHelp)
+@@ -166,7 +171,12 @@
+ 		notice()
+ 		help("↑/↓ or 1-3 choose  •  enter select  •  esc disconnect")
+ 	case scBusy:
+-		b.WriteString("\n" + m.spinner.View() + " " + m.busyLabel)
++		b.WriteString("\n" + m.spinner.View() + " " + m.busyLabel + "\n\n")
++		if !m.escAt.IsZero() && time.Since(m.escAt) < 3*time.Second {
++			b.WriteString(styleErr.Render("Press esc again to cancel"))
++		} else {
++			b.WriteString(styleHelp.Render("esc twice to cancel"))
++		}
+ 	}
+ 	return b.String()
+ }
+@@ -279,24 +289,6 @@
+ 	return m.listFrame("Saved servers", right, pad("NAME", 24)+pad("CONNECTION", 38)+pad("AUTH", 10)+"HOST KEY", rows, m.sel, status, styleHelp.Render(trunc(footer, inner)))
+ }
+ 
+-func (m *Model) accountListView() string {
+-	w, _ := m.size()
+-	inner := max(w-4, 20)
+-	var rows []string
+-	for _, a := range m.accountServers {
+-		rows = append(rows, pad(a.Name, 28)+a.URL)
+-	}
+-	if len(rows) == 0 {
+-		rows = append(rows, "No self-hosted servers yet. Use Add Server on the main menu.")
+-	}
+-	status := m.statusLine(inner)
+-	if m.confirm != "" {
+-		status = styleErr.Render(trunc("Remove "+m.confirm+" from this list? Press y to confirm.", inner))
+-	}
+-	return m.listFrame("Self-hosted servers", "", pad("NAME", 28)+"ADDRESS", rows, m.acctSel, status,
+-		styleHelp.Render("↑/↓ select  •  enter open  •  d remove  •  esc back"))
+-}
+-
+ // ---- firecracker dashboard ---------------------------------------------------
+ 
+ // dashboardView fills the whole terminal: header, VM table, detail pane, footer.

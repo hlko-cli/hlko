@@ -12,7 +12,10 @@ import (
 // public key. The base rootfs must permit key-based root login.
 const GuestUser = "root"
 
-const appName = "fc-launcher"
+const appName = "hlko"
+
+// legacyAppName is the name data was stored under before the rename to HLKO.
+const legacyAppName = "fc-launcher"
 
 // Config is the application configuration.
 type Config struct {
@@ -27,12 +30,9 @@ type Config struct {
 	BootTimeout    time.Duration
 
 	// Local settings.
-	DataDir        string // generated keys live under DataDir/keys/<vm-id>/
-	LogPath        string
-	DBPath         string // SQLite: account servers, local-mode vault and servers
-
-	// OfficialServerURL is the account server behind the "Official Server" menu entry.
-	OfficialServerURL string
+	DataDir string // generated keys live under DataDir/keys/<vm-id>/
+	LogPath string
+	DBPath  string // SQLite: account servers, local-mode vault and servers
 }
 
 // Default returns the default configuration.
@@ -52,9 +52,32 @@ func Default() (Config, error) {
 		DataDir:        dataDir,
 		LogPath:        filepath.Join(dataDir, appName+".log"),
 		DBPath:         filepath.Join(dataDir, appName+".db"),
-
-		OfficialServerURL: "https://accounts.fc-launcher.example",
 	}, nil
+}
+
+// MigrateLegacy moves data stored by the old "fc-launcher" build (saved
+// servers, vault, keys, log) to the HLKO data directory. It does nothing if
+// the new directory already exists or there is no old one.
+func MigrateLegacy(c Config) error {
+	legacyDir := filepath.Join(filepath.Dir(c.DataDir), legacyAppName)
+	if _, err := os.Stat(c.DataDir); err == nil {
+		return nil
+	}
+	if _, err := os.Stat(legacyDir); err != nil {
+		return nil
+	}
+	if err := os.Rename(legacyDir, c.DataDir); err != nil {
+		return err
+	}
+	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".log"} {
+		old := filepath.Join(c.DataDir, legacyAppName+suffix)
+		if _, err := os.Stat(old); err == nil {
+			if err := os.Rename(old, filepath.Join(c.DataDir, appName+suffix)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Validate reports configuration problems.

@@ -3,6 +3,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -26,26 +27,25 @@ import (
 type screen int
 
 const (
-	scStartup       screen = iota // Official / Self-hosted / Add Server / Local Mode
-	scAccountList                 // saved self-hosted account servers
-	scAddAccount                  // form: name + address
-	scAuthMenu                    // Log in / Register
-	scRegister                    // form
-	scLogin                       // form
-	scLoginOTP                    // form: authenticator code
-	scTOTPSetup                   // QR code + confirmation code
-	scMaster                      // form: local-mode master password
-	scResetConfirm                // form: type RESET to delete local data
-	scSaved                       // saved SSH servers
-	scServerForm                  // form: add / edit SSH server
-	scChangePw                    // form
-	scFingerprint                 // trust a host key?
-	scBusy                        // spinner while something runs
-	scRemote                      // Main Server / Firecracker
-	scSudo                        // form: sudo password
-	scFirecracker                 // microVM dashboard
-	scNewVM                       // form
-	scSession                     // the terminal belongs to a shell
+	scStartup      screen = iota // main menu: saved account servers, Add Server, Local Mode
+	scAddAccount                 // form: name + address
+	scAuthMenu                   // Log in / Register
+	scRegister                   // form
+	scLogin                      // form
+	scLoginOTP                   // form: authenticator code
+	scTOTPSetup                  // QR code + confirmation code
+	scMaster                     // form: local-mode master password
+	scResetConfirm               // form: type RESET to delete local data
+	scSaved                      // saved SSH servers
+	scServerForm                 // form: add / edit SSH server
+	scChangePw                   // form
+	scFingerprint                // trust a host key?
+	scBusy                       // spinner while something runs
+	scRemote                     // Main Server / Firecracker
+	scSudo                       // form: sudo password
+	scFirecracker                // microVM dashboard
+	scNewVM                      // form
+	scSession                    // the terminal belongs to a shell
 )
 
 // accountSession is a signed-in account server session. Everything here is RAM only.
@@ -64,11 +64,15 @@ type pendingAuth struct {
 
 // Model is the root Bubble Tea model.
 type Model struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	cfg    config.Config
-	log    *slog.Logger
-	db     *storage.DB
+	ctx      context.Context // context for new commands: the app's, or the running operation's
+	appCtx   context.Context
+	cancel   context.CancelFunc
+	opCancel context.CancelFunc // cancels the running operation (esc twice)
+	opGen    int                // changes whenever an operation starts or is cancelled
+	escAt    time.Time          // when esc was pressed once on the busy screen
+	cfg      config.Config
+	log      *slog.Logger
+	db       *storage.DB
 
 	screen        screen
 	width, height int
@@ -78,12 +82,12 @@ type Model struct {
 	busyLabel     string
 	busyReturn    screen // where to go if the busy operation fails
 
-	f       form
-	menuSel int
-	confirm string // pending destructive action (id / url / "install"); the next key answers it
+	f        form
+	menuSel  int    // selection in the account log-in menu
+	startSel int    // selection in the main menu
+	confirm  string // pending destructive action (id / url / "install"); the next key answers it
 
 	accountServers []storage.AccountServer
-	acctSel        int
 	acct           *accountSession // nil in local mode
 	sessions       map[string]*accountSession
 	local          bool
@@ -117,14 +121,56 @@ type Model struct {
 func New(ctx context.Context, cfg config.Config, log *slog.Logger, db *storage.DB) *Model {
 	ctx, cancel := context.WithCancel(ctx)
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(styleAccent))
-	return &Model{ctx: ctx, cancel: cancel, cfg: cfg, log: log, db: db, spinner: sp, sessions: map[string]*accountSession{}}
+	return &Model{ctx: ctx, appCtx: ctx, cancel: cancel, cfg: cfg, log: log, db: db, spinner: sp, sessions: map[string]*accountSession{}}
 }
 
 // Init implements tea.Model.
-func (m *Model) Init() tea.Cmd { return textinput.Blink }
+func (m *Model) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.accountServersCmd()) }
+
+// opResult carries the result of a cancellable operation together with the
+// generation it started in, so a result that arrives after the user cancelled
+// can be recognised and dropped.
+type opResult struct {
+	gen int
+	msg tea.Msg
+}
 
 // Update implements tea.Model.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if r, ok := msg.(opResult); ok {
+		if r.gen != m.opGen { // cancelled, or superseded by a newer operation
+			m.discard(r.msg)
+			return m, nil
+		}
+		if m.opCancel != nil {
+			m.opCancel()
+			m.opCancel = nil
+		}
+		// The operation is over. Follow-up commands started by its result
+		// must belong to the app context, not the finished operation's.
+		m.ctx = m.appCtx
+		msg = r.msg
+	}
+	model, cmd := m.update(msg)
+	if m.screen != scBusy {
+		m.ctx = m.appCtx // later commands are not tied to the finished operation
+	}
+	return model, cmd
+}
+
+// discard releases what a dropped result holds.
+func (m *Model) discard(msg tea.Msg) {
+	switch r := msg.(type) {
+	case sshConnectedMsg:
+		_ = r.client.Close()
+	case unlockedMsg:
+		if !r.borrowedKey {
+			vault.Zero(r.key)
+		}
+	}
+}
+
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -159,15 +205,63 @@ func (m *Model) busy() bool {
 	return false
 }
 
-// goBusy shows a spinner; ret is where a failure returns to.
+// goBusy shows a spinner; ret is where a failure or a cancel returns to. It
+// gives new commands a context of their own that esc-esc can cancel.
 func (m *Model) goBusy(label string, ret screen) tea.Cmd {
+	if m.opCancel != nil {
+		m.opCancel()
+	}
+	m.opGen++
+	m.ctx, m.opCancel = context.WithCancel(m.appCtx)
 	m.screen, m.busyLabel, m.busyReturn = scBusy, label, ret
-	m.errMsg, m.notice = "", ""
+	m.errMsg, m.notice, m.escAt = "", "", time.Time{}
 	return m.spinner.Tick
 }
 
+// busyBatch shows the spinner and runs build()'s command as a cancellable
+// operation. build runs after the operation's context exists, so the command
+// it creates is cancelled by it.
+func (m *Model) busyBatch(label string, ret screen, build func() tea.Cmd) tea.Cmd {
+	spin := m.goBusy(label, ret)
+	gen, cmd := m.opGen, build()
+	return tea.Batch(spin, func() tea.Msg { return opResult{gen: gen, msg: cmd()} })
+}
+
+// keysBusy: pressing esc twice within three seconds cancels the running operation.
+func (m *Model) keysBusy(msg tea.Msg) (tea.Model, tea.Cmd) {
+	k, ok := msg.(tea.KeyMsg)
+	if !ok || k.String() != "esc" {
+		return m, nil
+	}
+	if !m.escAt.IsZero() && time.Since(m.escAt) < 3*time.Second {
+		if m.opCancel != nil {
+			m.opCancel()
+			m.opCancel = nil
+		}
+		m.opGen++ // anything the cancelled operation still returns is dropped
+		m.ctx, m.escAt = m.appCtx, time.Time{}
+		m.screen, m.notice, m.errMsg = m.busyReturn, "", "Cancelled."
+		if m.busyReturn == scStartup {
+			// Opening an account or Local Mode may have staged state before
+			// the wait; a cancelled attempt must leave the main menu clean.
+			m.acct, m.local = nil, false
+		}
+		return m, nil
+	}
+	m.escAt = time.Now()
+	return m, nil
+}
+
 func (m *Model) fail(ret screen, err error) {
-	m.screen, m.errMsg, m.notice = ret, err.Error(), ""
+	m.screen, m.errMsg, m.notice = ret, errText(err), ""
+}
+
+// errText is the message shown for err; a cancelled operation just says so.
+func errText(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "Cancelled."
+	}
+	return err.Error()
 }
 
 // shutdown cancels work, closes connections, signs out of every account
@@ -207,7 +301,7 @@ func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
 			return nil, true
 		}
 		m.accountServers = msg.list
-		m.acctSel = min(m.acctSel, max(len(msg.list)-1, 0))
+		m.startSel = min(m.startSel, len(msg.list)+1)
 		return nil, true
 
 	case accountServerSavedMsg:
@@ -215,7 +309,7 @@ func (m *Model) handleAsync(msg tea.Msg) (tea.Cmd, bool) {
 			m.fail(m.busyReturn, msg.err)
 			return nil, true
 		}
-		m.screen = scAccountList
+		m.screen, m.notice = scStartup, msg.notice
 		return m.accountServersCmd(), true
 
 	case registerDoneMsg:
@@ -461,7 +555,7 @@ func (m *Model) onUnlocked(msg unlockedMsg) tea.Cmd {
 		case m.acct != nil && m.pending.username != "": // a fresh login failed after the code step
 			m.totp = nil
 			m.openLogin(m.pending.username)
-			m.errMsg = msg.err.Error()
+			m.errMsg = errText(msg.err)
 			return textinput.Blink
 		case m.acct != nil: // resuming a retained session failed: it expired
 			delete(m.sessions, m.acct.url)
@@ -498,7 +592,7 @@ func (m *Model) openMasterUnlock() {
 
 func (m *Model) openMasterCreate() {
 	m.openForm(scMaster, []field{
-		{label: "Create a master password (protects your saved SSH credentials)", password: true},
+		{label: fmt.Sprintf("Create a master password (at least %d characters)", minMasterPassword), password: true},
 		{label: "Confirm master password", password: true},
 	})
 	m.notice = "There is no way to recover this password if you forget it."
@@ -601,8 +695,8 @@ func (m *Model) handleKey(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m.screen {
 	case scStartup:
 		return m.keysStartup(msg)
-	case scAccountList:
-		return m.keysAccountList(msg)
+	case scBusy:
+		return m.keysBusy(msg)
 	case scAuthMenu:
 		return m.keysAuthMenu(msg)
 	case scSaved:
@@ -698,7 +792,7 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 			m.errMsg = "Enter the code from your authenticator app."
 			return m, nil
 		}
-		return m, tea.Batch(m.goBusy("Signing in and unlocking your vault…", m.screen), m.loginFinishCmd(code))
+		return m, m.busyBatch("Signing in and unlocking your vault…", m.screen, func() tea.Cmd { return m.loginFinishCmd(code) })
 	case scMaster:
 		return m.submitMaster()
 	case scResetConfirm:
@@ -706,14 +800,14 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 			m.errMsg = "Type RESET in capital letters to confirm, or press esc to go back."
 			return m, nil
 		}
-		return m, tea.Batch(m.goBusy("Deleting local data…", scResetConfirm), m.resetLocalCmd())
+		return m, m.busyBatch("Deleting local data…", scResetConfirm, func() tea.Cmd { return m.resetLocalCmd() })
 	case scServerForm:
 		return m.submitServerForm()
 	case scChangePw:
 		return m.submitChangePw()
 	case scSudo:
 		m.mgr.SetSudoPassword(m.f.value(0))
-		return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
+		return m, m.busyBatch("Checking the server…", scRemote, func() tea.Cmd { return m.fcBootstrapCmd() })
 	case scNewVM:
 		return m.submitNewVM()
 	}
@@ -722,35 +816,55 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 
 // ---- startup / account servers ----------------------------------------------
 
-var startupItems = []string{"Official Server", "Self-hosted Servers", "Add Server", "Local Mode"}
+// startupLabels lists the main menu: every saved account server, then Add Server and Local Mode.
+func (m *Model) startupLabels() []string {
+	out := make([]string, 0, len(m.accountServers)+2)
+	for _, a := range m.accountServers {
+		out = append(out, a.Name+"   "+a.URL)
+	}
+	return append(out, "Add Server", "Local Mode")
+}
 
 func (m *Model) keysStartup(msg tea.Msg) (tea.Model, tea.Cmd) {
 	k, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
 	}
-	m.errMsg = ""
+	if m.confirm != "" { // removing a saved account server: only "y" proceeds
+		url := m.confirm
+		m.confirm = ""
+		if k.String() == "y" {
+			return m, m.busyBatch("Removing…", scStartup, func() tea.Cmd { return m.deleteAccountServerCmd(url) })
+		}
+		return m, nil
+	}
+	m.errMsg, m.notice = "", ""
+	n := len(m.accountServers) + 2
 	switch s := k.String(); s {
 	case "up", "k", "down", "j":
-		moveSel(s, &m.menuSel, len(startupItems))
-	case "1", "2", "3", "4":
-		return m.startupChoose(int(s[0] - '1'))
+		moveSel(s, &m.startSel, n)
 	case "enter":
-		return m.startupChoose(m.menuSel)
+		return m.startupChoose(m.startSel)
+	case "d":
+		if m.startSel < len(m.accountServers) {
+			m.confirm = m.accountServers[m.startSel].URL
+		}
 	case "q", "esc":
 		return m, m.shutdown()
+	default:
+		if len(s) == 1 && s[0] >= '1' && s[0] <= '9' && int(s[0]-'1') < n {
+			return m.startupChoose(int(s[0] - '1'))
+		}
 	}
 	return m, nil
 }
 
 func (m *Model) startupChoose(i int) (tea.Model, tea.Cmd) {
-	switch i {
-	case 0:
-		return m.openAccount("Official Server", m.cfg.OfficialServerURL)
-	case 1:
-		m.screen, m.acctSel = scAccountList, 0
-		return m, m.accountServersCmd()
-	case 2:
+	switch {
+	case i < len(m.accountServers):
+		a := m.accountServers[i]
+		return m.openAccount(a.Name, a.URL)
+	case i == len(m.accountServers):
 		m.openForm(scAddAccount, []field{
 			{label: "Name", placeholder: "my account server"},
 			{label: "IP address or URL", placeholder: "accounts.example.com   or   203.0.113.5:3000"},
@@ -758,14 +872,14 @@ func (m *Model) startupChoose(i int) (tea.Model, tea.Cmd) {
 		return m, textinput.Blink
 	default:
 		m.local = true
-		return m, tea.Batch(m.goBusy("Opening the local vault…", scStartup), m.localVaultCmd())
+		return m, m.busyBatch("Opening the local vault…", scStartup, func() tea.Cmd { return m.localVaultCmd() })
 	}
 }
 
 func (m *Model) openAccount(name, url string) (tea.Model, tea.Cmd) {
 	if s := m.sessions[url]; s != nil { // signed in earlier in this app run
 		m.acct = s
-		return m, tea.Batch(m.goBusy("Loading your servers…", scStartup), m.resumeCmd(s))
+		return m, m.busyBatch("Loading your servers…", scStartup, func() tea.Cmd { return m.resumeCmd(s) })
 	}
 	c, err := api.New(url)
 	if err != nil {
@@ -774,38 +888,6 @@ func (m *Model) openAccount(name, url string) (tea.Model, tea.Cmd) {
 	}
 	m.acct = &accountSession{name: name, url: url, client: c}
 	m.screen, m.menuSel, m.errMsg = scAuthMenu, 0, ""
-	return m, nil
-}
-
-func (m *Model) keysAccountList(msg tea.Msg) (tea.Model, tea.Cmd) {
-	k, ok := msg.(tea.KeyMsg)
-	if !ok {
-		return m, nil
-	}
-	if m.confirm != "" {
-		url := m.confirm
-		m.confirm = ""
-		if k.String() == "y" {
-			return m, tea.Batch(m.goBusy("Removing…", scAccountList), m.deleteAccountServerCmd(url))
-		}
-		return m, nil
-	}
-	m.errMsg, m.notice = "", ""
-	switch s := k.String(); s {
-	case "up", "k", "down", "j":
-		moveSel(s, &m.acctSel, len(m.accountServers))
-	case "enter":
-		if m.acctSel < len(m.accountServers) {
-			a := m.accountServers[m.acctSel]
-			return m.openAccount(a.Name, a.URL)
-		}
-	case "d":
-		if m.acctSel < len(m.accountServers) {
-			m.confirm = m.accountServers[m.acctSel].URL
-		}
-	case "esc", "q":
-		m.screen = scStartup
-	}
 	return m, nil
 }
 
@@ -820,10 +902,22 @@ func (m *Model) submitAddAccount() (tea.Model, tea.Cmd) {
 		m.errMsg = err.Error()
 		return m, nil
 	}
-	return m, tea.Batch(m.goBusy("Saving…", scAddAccount), m.addAccountServerCmd(name, url))
+	return m, m.busyBatch("Saving…", scAddAccount, func() tea.Cmd { return m.addAccountServerCmd(name, url) })
 }
 
 // ---- account auth -------------------------------------------------------------
+
+// minMasterPassword is the shortest allowed Local Mode master password.
+const minMasterPassword = 6
+
+// minPasswordLen is the shortest allowed password: 6 for the local master
+// password, 10 for account passwords (what the account server enforces).
+func (m *Model) minPasswordLen() int {
+	if m.acct == nil {
+		return minMasterPassword
+	}
+	return 10
+}
 
 var authItems = []string{"Log in", "Register", "Back"}
 
@@ -886,7 +980,7 @@ func (m *Model) submitRegister() (tea.Model, tea.Cmd) {
 		m.errMsg = "The passwords do not match."
 	default:
 		m.pending = pendingAuth{username: user, password: pw}
-		return m, tea.Batch(m.goBusy("Creating your account…", scRegister), m.registerCmd(user, pw))
+		return m, m.busyBatch("Creating your account…", scRegister, func() tea.Cmd { return m.registerCmd(user, pw) })
 	}
 	return m, nil
 }
@@ -898,7 +992,7 @@ func (m *Model) submitLogin() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.pending = pendingAuth{username: user, password: pw, keep: m.f.value(2) == "yes"}
-	return m, tea.Batch(m.goBusy("Checking your password…", scLogin), m.loginPasswordCmd(user, pw))
+	return m, m.busyBatch("Checking your password…", scLogin, func() tea.Cmd { return m.loginPasswordCmd(user, pw) })
 }
 
 func (m *Model) submitMaster() (tea.Model, tea.Cmd) {
@@ -908,8 +1002,8 @@ func (m *Model) submitMaster() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.masterCreate {
-		if len(pw) < 10 {
-			m.errMsg = "The master password must be at least 10 characters."
+		if len(pw) < minMasterPassword {
+			m.errMsg = fmt.Sprintf("The master password must be at least %d characters.", minMasterPassword)
 			return m, nil
 		}
 		if pw != m.f.value(1) {
@@ -917,7 +1011,7 @@ func (m *Model) submitMaster() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
-	return m, tea.Batch(m.goBusy("Unlocking…", scMaster), m.localUnlockCmd(pw, m.masterCreate))
+	return m, m.busyBatch("Unlocking…", scMaster, func() tea.Cmd { return m.localUnlockCmd(pw, m.masterCreate) })
 }
 
 func (m *Model) submitChangePw() (tea.Model, tea.Cmd) {
@@ -925,12 +1019,12 @@ func (m *Model) submitChangePw() (tea.Model, tea.Cmd) {
 	switch {
 	case cur == "":
 		m.errMsg = "Enter your current password."
-	case len(next) < 10:
-		m.errMsg = "The new password must be at least 10 characters."
+	case len(next) < m.minPasswordLen():
+		m.errMsg = fmt.Sprintf("The new password must be at least %d characters.", m.minPasswordLen())
 	case next != m.f.value(2):
 		m.errMsg = "The new passwords do not match."
 	default:
-		return m, tea.Batch(m.goBusy("Re-encrypting your vault…", scChangePw), m.changePasswordCmd(cur, next))
+		return m, m.busyBatch("Re-encrypting your vault…", scChangePw, func() tea.Cmd { return m.changePasswordCmd(cur, next) })
 	}
 	return m, nil
 }
@@ -946,7 +1040,7 @@ func (m *Model) keysSaved(msg tea.Msg) (tea.Model, tea.Cmd) {
 		id := m.confirm
 		m.confirm = ""
 		if k.String() == "y" {
-			return m, tea.Batch(m.goBusy("Deleting…", scSaved), m.deleteServerCmd(id))
+			return m, m.busyBatch("Deleting…", scSaved, func() tea.Cmd { return m.deleteServerCmd(id) })
 		}
 		return m, nil
 	}
@@ -960,7 +1054,7 @@ func (m *Model) keysSaved(msg tea.Msg) (tea.Model, tea.Cmd) {
 		moveSel(s, &m.sel, len(m.records))
 	case "enter":
 		if rec != nil {
-			return m, tea.Batch(m.goBusy("Connecting to "+rec.Name+"…", scSaved), m.sshConnectCmd(*rec, ""))
+			return m, m.busyBatch("Connecting to "+rec.Name+"…", scSaved, func() tea.Cmd { return m.sshConnectCmd(*rec, "") })
 		}
 	case "n":
 		m.openServerForm(nil)
@@ -978,7 +1072,7 @@ func (m *Model) keysSaved(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "p":
 		m.openForm(scChangePw, []field{
 			{label: "Current password", password: true},
-			{label: "New password (at least 10 characters)", password: true},
+			{label: fmt.Sprintf("New password (at least %d characters)", m.minPasswordLen()), password: true},
 			{label: "Confirm new password", password: true},
 		})
 		return m, textinput.Blink
@@ -1059,7 +1153,7 @@ func (m *Model) submitServerForm() (tea.Model, tea.Cmd) {
 		}
 		secret = string(pem)
 	}
-	return m, tea.Batch(m.goBusy("Saving…", scServerForm), m.saveServerCmd(servers.Server{Record: rec, Secret: secret}))
+	return m, m.busyBatch("Saving…", scServerForm, func() tea.Cmd { return m.saveServerCmd(servers.Server{Record: rec, Secret: secret}) })
 }
 
 func (m *Model) keysFingerprint(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1071,7 +1165,7 @@ func (m *Model) keysFingerprint(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "y":
 		if !changed { // a changed key is never accepted from here
-			return m, tea.Batch(m.goBusy("Connecting…", scSaved), m.sshConnectCmd(m.hostKeySrv.Record, m.hostKey.Fingerprint))
+			return m, m.busyBatch("Connecting…", scSaved, func() tea.Cmd { return m.sshConnectCmd(m.hostKeySrv.Record, m.hostKey.Fingerprint) })
 		}
 	case "n", "esc", "q", "enter":
 		m.screen = scSaved
@@ -1101,7 +1195,7 @@ func (m *Model) keysRemote(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.mgr = firecracker.NewManager(m.client, m.cfg, sudoPw, m.log)
 			m.sudoPrompted = false
-			return m, tea.Batch(m.goBusy("Checking the server…", scRemote), m.fcBootstrapCmd())
+			return m, m.busyBatch("Checking the server…", scRemote, func() tea.Cmd { return m.fcBootstrapCmd() })
 		default:
 			return m, m.disconnect()
 		}
@@ -1145,7 +1239,7 @@ func (m *Model) keysFirecracker(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if c == "install" {
-			return m, tea.Batch(m.goBusy("Installing Firecracker on the server (this can take several minutes)…", scFirecracker), m.installCmd())
+			return m, m.busyBatch("Installing Firecracker on the server (this can take several minutes)…", scFirecracker, func() tea.Cmd { return m.installCmd() })
 		}
 		if e := m.entry(c); e != nil && !e.busy() {
 			e.state, e.err = vmDestroying, ""
@@ -1167,7 +1261,7 @@ func (m *Model) keysFirecracker(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		return m, tea.Batch(m.goBusy("Reading the server's resources…", scFirecracker), m.fcRefreshCmd(true))
+		return m, m.busyBatch("Reading the server's resources…", scFirecracker, func() tea.Cmd { return m.fcRefreshCmd(true) })
 	case "i":
 		if m.statusKnown && len(m.status.Missing()) == 0 && len(m.templates) > 0 {
 			m.notice = "Firecracker, the kernel and an OS template are already installed."

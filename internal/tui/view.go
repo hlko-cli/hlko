@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
-
 )
 
 var (
@@ -26,8 +26,6 @@ func (m *Model) View() string {
 		return m.dashboardView()
 	case scSaved:
 		return m.savedView()
-	case scAccountList:
-		return m.accountListView()
 	}
 	return m.centered(m.dialogBody())
 }
@@ -69,7 +67,7 @@ func (m *Model) accountName() string {
 // dialogBody renders the centered dialogs: menus, forms, prompts, spinner.
 func (m *Model) dialogBody() string {
 	var b strings.Builder
-	b.WriteString(styleTitle.Render("Firecracker microVM Launcher") + "\n")
+	b.WriteString(styleTitle.Render("HLKO : Hybrid LLM & Kernel Orchestrator") + "\n")
 	sub := func(s string) { b.WriteString(styleSubtitle.Render(s) + "\n\n") }
 	notice := func() {
 		if m.notice != "" {
@@ -83,15 +81,22 @@ func (m *Model) dialogBody() string {
 	switch m.screen {
 	case scStartup:
 		sub("Manage SSH servers and Firecracker microVMs")
-		b.WriteString(m.menu(startupItems, m.menuSel))
+		b.WriteString(m.menu(m.startupLabels(), m.startSel))
 		notice()
-		help("↑/↓ or 1-4 choose  •  enter select  •  q quit")
+		if m.confirm != "" {
+			b.WriteString(styleErr.Render("Remove this account server from the list? Press y to confirm, any other key to cancel.") + "\n")
+		}
+		if len(m.accountServers) > 0 {
+			help("↑/↓ choose  •  enter select  •  d remove a server  •  q quit")
+		} else {
+			help("↑/↓ choose  •  enter select  •  q quit")
+		}
 	case scAuthMenu:
 		sub(m.acct.name + "  ·  " + m.acct.url)
 		b.WriteString(m.menu(authItems, m.menuSel))
 		help("↑/↓ or 1-3 choose  •  enter select  •  esc back")
 	case scAddAccount:
-		sub("Add a self-hosted account server")
+		sub("Add an account server")
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		help(formHelp)
@@ -166,7 +171,12 @@ func (m *Model) dialogBody() string {
 		notice()
 		help("↑/↓ or 1-3 choose  •  enter select  •  esc disconnect")
 	case scBusy:
-		b.WriteString("\n" + m.spinner.View() + " " + m.busyLabel)
+		b.WriteString("\n" + m.spinner.View() + " " + m.busyLabel + "\n\n")
+		if !m.escAt.IsZero() && time.Since(m.escAt) < 3*time.Second {
+			b.WriteString(styleErr.Render("Press esc again to cancel"))
+		} else {
+			b.WriteString(styleHelp.Render("esc twice to cancel"))
+		}
 	}
 	return b.String()
 }
@@ -277,24 +287,6 @@ func (m *Model) savedView() string {
 		status = styleErr.Render(trunc("Delete "+name+"? Press y to confirm, any other key to cancel.", inner))
 	}
 	return m.listFrame("Saved servers", right, pad("NAME", 24)+pad("CONNECTION", 38)+pad("AUTH", 10)+"HOST KEY", rows, m.sel, status, styleHelp.Render(trunc(footer, inner)))
-}
-
-func (m *Model) accountListView() string {
-	w, _ := m.size()
-	inner := max(w-4, 20)
-	var rows []string
-	for _, a := range m.accountServers {
-		rows = append(rows, pad(a.Name, 28)+a.URL)
-	}
-	if len(rows) == 0 {
-		rows = append(rows, "No self-hosted servers yet. Use Add Server on the main menu.")
-	}
-	status := m.statusLine(inner)
-	if m.confirm != "" {
-		status = styleErr.Render(trunc("Remove "+m.confirm+" from this list? Press y to confirm.", inner))
-	}
-	return m.listFrame("Self-hosted servers", "", pad("NAME", 28)+"ADDRESS", rows, m.acctSel, status,
-		styleHelp.Render("↑/↓ select  •  enter open  •  d remove  •  esc back"))
 }
 
 // ---- firecracker dashboard ---------------------------------------------------
@@ -470,4 +462,3 @@ func trunc(s string, w int) string {
 	}
 	return s
 }
-

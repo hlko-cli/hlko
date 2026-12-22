@@ -100,16 +100,40 @@ func Dial(ctx context.Context, c Credentials, timeout time.Duration) (*Client, e
 		return nil, fmt.Errorf("connect to %s: %w", addr, err)
 	}
 	_ = nc.SetDeadline(time.Now().Add(timeout)) // bound the handshake
-	sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
-	if err != nil {
+	// Run the handshake in the background so that cancelling ctx (the user
+	// pressing esc twice while connecting) stops the wait at once.
+	type handshake struct {
+		sc    ssh.Conn
+		chans <-chan ssh.NewChannel
+		reqs  <-chan *ssh.Request
+		err   error
+	}
+	done := make(chan handshake, 1)
+	go func() {
+		sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
+		done <- handshake{sc, chans, reqs, err}
+	}()
+	var hs handshake
+	select {
+	case <-ctx.Done():
+		nc.Close()
+		go func() { // a handshake that finished anyway must not leak its connection
+			if h := <-done; h.err == nil {
+				h.sc.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case hs = <-done:
+	}
+	if hs.err != nil {
 		nc.Close()
 		if hkErr != nil {
 			return nil, hkErr
 		}
-		return nil, fmt.Errorf("ssh handshake with %s: %w", addr, err)
+		return nil, fmt.Errorf("ssh handshake with %s: %w", addr, hs.err)
 	}
 	_ = nc.SetDeadline(time.Time{})
-	return &Client{conn: ssh.NewClient(sc, chans, reqs)}, nil
+	return &Client{conn: ssh.NewClient(hs.sc, hs.chans, hs.reqs)}, nil
 }
 
 // Dial opens a direct-tcpip channel through the host to addr.
