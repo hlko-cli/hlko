@@ -15,11 +15,11 @@ import (
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver (no CGO)
 
-	"github.com/saumyadip/fc-launcher/internal/servers"
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/servers"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
-// AccountServer is a self-hosted account server the user added.
+// AccountServer is an account server (an hlko-server) the user added.
 type AccountServer struct {
 	Name string
 	URL  string
@@ -72,7 +72,7 @@ func (d *DB) Close() error { return d.db.Close() }
 
 // ---- account servers ----
 
-// AccountServers lists self-hosted account servers.
+// AccountServers lists account servers.
 func (d *DB) AccountServers(ctx context.Context) ([]AccountServer, error) {
 	rows, err := d.db.QueryContext(ctx, `SELECT name, url FROM account_servers ORDER BY name`)
 	if err != nil {
@@ -123,7 +123,7 @@ func (d *DB) LocalVault(ctx context.Context) (*vault.WrappedKey, error) {
 	return &w, nil
 }
 
-// SaveLocalVault stores the wrapped vault key (create or replace after a password change).
+// SaveLocalVault stores the wrapped vault key (create, or replace after a password change).
 func (d *DB) SaveLocalVault(ctx context.Context, w vault.WrappedKey) error {
 	raw, err := json.Marshal(w)
 	if err != nil {

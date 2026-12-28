@@ -9,14 +9,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-var (
-	styleFrame = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorAccent).
-			Padding(0, 1)
-	styleSel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(colorAccent)
-)
-
 // View implements tea.Model.
 func (m *Model) View() string {
 	switch m.screen {
@@ -87,21 +79,12 @@ func (m *Model) dialogBody() string {
 			b.WriteString(styleErr.Render("Remove this account server from the list? Press y to confirm, any other key to cancel.") + "\n")
 		}
 		if len(m.accountServers) > 0 {
-			help("↑/↓ choose  •  enter select  •  d remove a server  •  q quit")
+			help("↑/↓ choose  •  enter select  •  d remove a server  •  ctrl+c quit")
 		} else {
-			help("↑/↓ choose  •  enter select  •  q quit")
+			help("↑/↓ choose  •  enter select  •  ctrl+c quit")
 		}
-	case scAuthMenu:
-		sub(m.acct.name + "  ·  " + m.acct.url)
-		b.WriteString(m.menu(authItems, m.menuSel))
-		help("↑/↓ or 1-3 choose  •  enter select  •  esc back")
 	case scAddAccount:
-		sub("Add an account server")
-		b.WriteString(m.f.view() + "\n")
-		notice()
-		help(formHelp)
-	case scRegister:
-		sub("Create an account on " + m.accountName())
+		sub("Add an hlko-server")
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		help(formHelp)
@@ -114,17 +97,15 @@ func (m *Model) dialogBody() string {
 		sub("Two-step verification: enter the 6-digit code from your authenticator app")
 		b.WriteString(m.f.view() + "\n")
 		notice()
-		help("enter continue  •  esc back to login")
-	case scTOTPSetup:
-		b.WriteString(m.totpBody())
+		help("enter continue  •  esc back to login  •  ctrl+c quit")
 	case scMaster:
 		sub("Local Mode: credentials are encrypted on this machine")
 		b.WriteString(m.f.view() + "\n")
 		notice()
 		if m.masterCreate {
-			help("tab/↑↓ move  •  enter create  •  esc back")
+			help("tab/↑↓ move  •  enter create  •  esc back  •  ctrl+c quit")
 		} else {
-			help("enter unlock  •  ctrl+r forgot password  •  esc back")
+			help("enter unlock  •  ctrl+r forgot password  •  esc back  •  ctrl+c quit")
 		}
 	case scResetConfirm:
 		b.WriteString("\n" + styleErr.Render("Reset the master password?") + "\n\n")
@@ -159,7 +140,7 @@ func (m *Model) dialogBody() string {
 			m.limits.CPUs, m.limits.MemMiB, m.limits.DiskMiB)) + "\n\n")
 		b.WriteString(m.f.view() + "\n")
 		if t, ok := m.templateByName(m.f.value(0)); ok && t.MinDiskMiB > 0 {
-			b.WriteString(styleHelp.Render(fmt.Sprintf("This template needs at least %d MiB of disk; any size above that works.", max(t.MinDiskMiB, 1))) + "\n")
+			b.WriteString(styleHelp.Render(fmt.Sprintf("This template needs at least %d MiB of disk; any size above that works.", t.MinDiskMiB)) + "\n")
 		}
 		notice()
 		help("tab/↑↓ move  •  ←/→ change template  •  enter next / create  •  esc back")
@@ -189,7 +170,7 @@ func (m *Model) fingerprintBody() string {
 		b.WriteString(fmt.Sprintf("%s has not been connected to before.\nIts host key fingerprint is:\n\n", m.hostKeySrv.Name))
 		b.WriteString(styleCode.Render(h.Fingerprint) + "\n\n")
 		b.WriteString("Compare it with the server's own fingerprint if you can,\nthen trust it to save it with this server.\n\n")
-		b.WriteString(styleHelp.Render("y trust and connect  •  n cancel"))
+		b.WriteString(styleHelp.Render("y trust and connect  •  esc cancel"))
 		return b.String()
 	}
 	b.WriteString(styleErr.Render("WARNING: the host key has changed") + "\n\n")
@@ -272,9 +253,9 @@ func (m *Model) savedView() string {
 			right += " · " + m.acct.username
 		}
 	}
-	footer := "↑/↓ select  •  enter connect  •  n add  •  e edit  •  d delete  •  p change password  •  esc back"
+	footer := "↑/↓ select · enter connect · n add · e edit · d delete · p change password · esc back · ctrl+c quit"
 	if m.acct != nil {
-		footer = "↑/↓ select  •  enter connect  •  n add  •  e edit  •  d delete  •  p password  •  l log out  •  esc back"
+		footer = "↑/↓ select · enter connect · n add · e edit · d delete · p password · l log out · esc back · ctrl+c quit"
 	}
 	status := m.statusLine(inner)
 	if m.confirm != "" {
@@ -403,7 +384,7 @@ func (m *Model) footer(inner int) string {
 	if m.confirm != "" {
 		return styleErr.Render(trunc(fmt.Sprintf("Destroy %s and delete its disk and key? Press y to confirm, any other key to cancel.", m.confirm), inner))
 	}
-	return styleHelp.Render(trunc("↑/↓ select · enter shell · n new · s start · x stop · r restart · d destroy · i install · esc back", inner))
+	return styleHelp.Render(trunc("↑/↓ select · enter shell · n new · s start · x stop · r restart · d destroy · i install · esc back · ctrl+c quit", inner))
 }
 
 // warnLine tells the user what the server still lacks before microVMs can be created.

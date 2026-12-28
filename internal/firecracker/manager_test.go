@@ -3,7 +3,7 @@ package firecracker
 import "testing"
 
 func TestParseVM(t *testing.T) {
-	out := "[fc-launcher] log noise\nFC_VM_ID=fc-3fa91c\nFC_GUEST_IP=172.16.0.2\nFC_HOST_IP=172.16.0.1\nFC_TAP=fc0\nFC_DIR=/var/lib/fc-launcher/vms/fc-3fa91c\n"
+	out := "[hlko] log noise\nFC_VM_ID=fc-3fa91c\nFC_GUEST_IP=172.16.0.2\nFC_HOST_IP=172.16.0.1\nFC_TAP=fc0\nFC_DIR=/var/lib/fc-launcher/vms/fc-3fa91c\n"
 	vm, err := parseVM(out)
 	if err != nil {
 		t.Fatal(err)

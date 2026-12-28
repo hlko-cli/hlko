@@ -19,11 +19,11 @@ type GuestConfig struct {
 }
 
 // DialFunc opens a connection to addr from the host's point of view: an SSH
-// direct-tcpip channel for a remote host, a plain TCP dial for this machine.
+// direct-tcpip channel (Client.Dial) for a server reached over SSH.
 type DialFunc func(network, addr string) (net.Conn, error)
 
-// DialGuest opens a connection to the microVM through dial (for a remote host
-// this is the equivalent of `ssh -J host guest`) and authenticates with the key.
+// DialGuest opens a connection to the microVM through dial (the equivalent of
+// `ssh -J host guest`) and authenticates with the key.
 //
 // The microVM host key is not pinned: the VM is created seconds earlier, its
 // address is a private /30 reachable only through the already-authenticated

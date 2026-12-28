@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/saumyadip/fc-launcher/internal/servers"
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/servers"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
 // GetVault fetches the wrapped vault key, or nil if the account has none yet.

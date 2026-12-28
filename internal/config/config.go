@@ -12,19 +12,19 @@ import (
 // public key. The base rootfs must permit key-based root login.
 const GuestUser = "root"
 
-const appName = "hlko"
-
-// legacyAppName is the name data was stored under before the rename to HLKO.
-const legacyAppName = "fc-launcher"
+const (
+	appName       = "hlko"
+	legacyAppName = "fc-launcher" // data was stored under this name before the rename
+)
 
 // Config is the application configuration.
 type Config struct {
 	// Remote (Firecracker host) settings.
-	BaseDir        string // holds vmlinux, rootfs.ext4 and vms/<id>/
+	BaseDir        string // holds vmlinux, OS templates and vms/<id>/
 	FirecrackerBin string
 
 	// SSH settings.
-	DefaultSSHPort int // port used when the user types a bare IP
+	DefaultSSHPort int // port used when none is given
 	GuestSSHPort   int // sshd port inside the microVM
 	ConnectTimeout time.Duration
 	BootTimeout    time.Duration
@@ -69,10 +69,10 @@ func MigrateLegacy(c Config) error {
 	if err := os.Rename(legacyDir, c.DataDir); err != nil {
 		return err
 	}
-	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".log"} {
-		old := filepath.Join(c.DataDir, legacyAppName+suffix)
+	for _, ext := range []string{".db", ".log"} {
+		old := filepath.Join(c.DataDir, legacyAppName+ext)
 		if _, err := os.Stat(old); err == nil {
-			if err := os.Rename(old, filepath.Join(c.DataDir, appName+suffix)); err != nil {
+			if err := os.Rename(old, filepath.Join(c.DataDir, appName+ext)); err != nil {
 				return err
 			}
 		}

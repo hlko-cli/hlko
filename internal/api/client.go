@@ -1,9 +1,7 @@
-// Package api talks to an account server over HTTPS REST. Authentication uses
-// the Better Auth endpoints (username + password, then a TOTP code from an
-// authenticator app); the session lives only in this client's in-memory cookie jar.
-//
-// The Better Auth paths below are its documented defaults. The /api/vault and
-// /api/servers endpoints are this app's own contract with the account server.
+// Package api talks to an account server (hlko-server) over HTTPS REST.
+// Sign-in is username + password, then a code from an authenticator app; the
+// session lives only in this client's in-memory cookie jar. The server has one
+// account that is created on the server itself, so there is no registration here.
 package api
 
 import (
@@ -23,16 +21,13 @@ import (
 
 // Endpoint paths.
 const (
-	pathSignUp            = "/api/auth/sign-up/email"
-	pathUsernameAvailable = "/api/auth/is-username-available"
-	pathSignInUsername    = "/api/auth/sign-in/username"
-	pathTwoFactorEnable   = "/api/auth/two-factor/enable"
-	pathTwoFactorVerify   = "/api/auth/two-factor/verify-totp"
-	pathTwoFactorBackup   = "/api/auth/two-factor/verify-backup-code"
-	pathSignOut           = "/api/auth/sign-out"
-	pathChangePassword    = "/api/auth/change-password"
-	pathVault             = "/api/vault"
-	pathServers           = "/api/servers"
+	pathSignInUsername  = "/api/auth/sign-in/username"
+	pathTwoFactorVerify = "/api/auth/two-factor/verify-totp"
+	pathTwoFactorBackup = "/api/auth/two-factor/verify-backup-code"
+	pathSignOut         = "/api/auth/sign-out"
+	pathChangePassword  = "/api/auth/change-password"
+	pathVault           = "/api/vault"
+	pathServers         = "/api/servers"
 )
 
 const maxBody = 4 << 20
@@ -56,9 +51,9 @@ type Client struct {
 	http *http.Client
 }
 
-// NormalizeURL turns what the user typed (an IP, host:port or URL) into a base
-// URL. HTTPS is the default and the only scheme allowed except for loopback
-// development servers.
+// NormalizeURL turns what the user typed (a host, host:port or URL) into a
+// base URL. HTTPS is the default and the only scheme allowed except for
+// loopback development servers.
 func NormalizeURL(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -121,7 +116,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "hlko")
-	// Better Auth rejects cookie-bearing requests without an Origin header.
+	// The server refuses writes whose Origin is not its own public address.
 	req.Header.Set("Origin", c.base.Scheme+"://"+c.base.Host)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -155,94 +150,25 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	return nil
 }
 
-// ---- registration and login (username + password + authenticator code) ----
-
-// TOTPSetup is what the server returns when authenticator (TOTP) login is switched on.
-type TOTPSetup struct {
-	URI         string   // otpauth:// URI, shown as a QR code
-	Secret      string   // base32 secret for manual entry
-	BackupCodes []string // one-time codes for when the authenticator is lost
-}
-
-// placeholderEmail fills the email slot Better Auth requires. Accounts here
-// have no email: this reserved, never-delivered address is derived from the
-// username (the account server must not require email verification).
-func placeholderEmail(username string) string {
-	return strings.ToLower(username) + "@users.fc-launcher.invalid"
-}
-
-// UsernameAvailable asks whether a username is free (Better Auth username plugin).
-func (c *Client) UsernameAvailable(ctx context.Context, username string) (bool, error) {
-	var res struct {
-		Available bool `json:"available"`
-	}
-	if err := c.do(ctx, http.MethodPost, pathUsernameAvailable, map[string]any{"username": username}, &res); err != nil {
-		return false, err
-	}
-	return res.Available, nil
-}
-
-// Register creates an account and switches on authenticator login. The caller
-// must show the returned setup and then confirm a code with VerifyTOTP.
-func (c *Client) Register(ctx context.Context, username, password string) (*TOTPSetup, error) {
-	if ok, err := c.UsernameAvailable(ctx, username); err == nil && !ok {
-		return nil, errors.New("that username is already taken")
-	}
-	body := map[string]any{"email": placeholderEmail(username), "password": password, "name": username, "username": username}
-	if err := c.do(ctx, http.MethodPost, pathSignUp, body, nil); err != nil {
-		return nil, err
-	}
-	setup, err := c.EnableTOTP(ctx, password)
-	if err != nil {
-		_ = c.Logout(ctx)
-		return nil, err
-	}
-	return setup, nil
-}
-
-// EnableTOTP starts authenticator setup for the signed-in account.
-func (c *Client) EnableTOTP(ctx context.Context, password string) (*TOTPSetup, error) {
-	var res struct {
-		TotpURI     string   `json:"totpURI"`
-		BackupCodes []string `json:"backupCodes"`
-	}
-	if err := c.do(ctx, http.MethodPost, pathTwoFactorEnable, map[string]any{"password": password, "issuer": "HLKO"}, &res); err != nil {
-		return nil, err
-	}
-	secret := ""
-	if u, err := url.Parse(res.TotpURI); err == nil {
-		secret = u.Query().Get("secret")
-	}
-	if res.TotpURI == "" || secret == "" {
-		return nil, errors.New("the account server did not return an authenticator secret")
-	}
-	return &TOTPSetup{URI: res.TotpURI, Secret: secret, BackupCodes: res.BackupCodes}, nil
-}
-
-// LoginPassword checks username and password. It returns nil when the server
-// now wants a code from the authenticator app. If the account has no
-// authenticator yet (an unfinished registration), the session is already open,
-// so authenticator setup starts right away and its details are returned.
-func (c *Client) LoginPassword(ctx context.Context, username, password string) (*TOTPSetup, error) {
+// LoginPassword checks username and password. The app requires a second
+// factor, so a server that signs the user in without asking for the
+// authenticator code is refused.
+func (c *Client) LoginPassword(ctx context.Context, username, password string) error {
 	var res struct {
 		TwoFactorRedirect bool `json:"twoFactorRedirect"`
 	}
 	if err := c.do(ctx, http.MethodPost, pathSignInUsername, map[string]any{"username": username, "password": password}, &res); err != nil {
-		return nil, err
+		return err
 	}
-	if res.TwoFactorRedirect {
-		return nil, nil
-	}
-	setup, err := c.EnableTOTP(ctx, password)
-	if err != nil {
+	if !res.TwoFactorRedirect {
 		_ = c.Logout(ctx)
-		return nil, fmt.Errorf("this account has no authenticator app yet, and setting one up failed: %w", err)
+		return errors.New("this account server did not ask for an authenticator code, which HLKO requires; refusing to continue")
 	}
-	return setup, nil
+	return nil
 }
 
-// VerifyTOTP completes login (or confirms setup) with a 6-digit authenticator
-// code. A backup code (it contains a dash) is accepted at login too.
+// VerifyTOTP completes login with a 6-digit authenticator code. A backup code
+// (it contains a dash) is accepted too.
 func (c *Client) VerifyTOTP(ctx context.Context, code string) error {
 	code = strings.TrimSpace(code)
 	path := pathTwoFactorVerify

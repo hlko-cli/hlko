@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/saumyadip/fc-launcher/internal/servers"
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/servers"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
 func TestDB(t *testing.T) {
@@ -49,6 +49,8 @@ func TestDB(t *testing.T) {
 	if len(l) != 1 || l[0].Fingerprint != "SHA256:xyz" || l[0].Auth != servers.AuthKey {
 		t.Fatalf("servers: %+v", l)
 	}
+
+	// forgotten master password: vault and local servers are deleted, account servers stay
 	if err := db.ResetLocal(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -58,12 +60,10 @@ func TestDB(t *testing.T) {
 	if l, _ := st.List(ctx); len(l) != 0 {
 		t.Fatal("reset must delete local servers")
 	}
-	if err := db.AddAccountServer(ctx, AccountServer{Name: "mine", URL: "https://a.example"}); err != nil {
-		t.Fatal(err)
-	}
 	if l, _ := db.AccountServers(ctx); len(l) != 1 {
 		t.Fatal("reset must not touch account servers")
 	}
+
 	if err := st.Save(ctx, r); err != nil {
 		t.Fatal(err)
 	}

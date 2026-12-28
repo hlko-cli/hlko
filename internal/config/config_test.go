@@ -33,8 +33,18 @@ func TestMigrateLegacy(t *testing.T) {
 	if _, err := os.Stat(legacy); err == nil {
 		t.Fatal("old directory should be gone")
 	}
-	// Running again, or with the new directory present, is a no-op.
-	if err := MigrateLegacy(c); err != nil {
+	if err := MigrateLegacy(c); err != nil { // second run is a no-op
 		t.Fatal(err)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	c, _ := Default()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.BaseDir = "relative"
+	if c.Validate() == nil {
+		t.Fatal("relative base dir must be rejected")
 	}
 }

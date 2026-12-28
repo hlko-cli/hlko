@@ -1,4 +1,4 @@
-// Package keygen creates the ed25519 key pair used to log in to the microVM.
+// Package keygen creates the ed25519 key pair used to log in to a microVM.
 package keygen
 
 import (

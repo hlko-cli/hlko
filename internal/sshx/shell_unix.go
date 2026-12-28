@@ -18,7 +18,7 @@ import (
 
 // Interactive runs an interactive login shell on cl, wired to the given
 // terminal files, until the shell exits. The terminal is put in raw mode for
-// the duration and window resizes are forwarded.
+// the duration and window resizes are forwarded. Ctrl+C goes to the remote shell.
 func Interactive(ctx context.Context, cl *ssh.Client, in, out *os.File) error {
 	fd := int(in.Fd())
 	if !term.IsTerminal(fd) {

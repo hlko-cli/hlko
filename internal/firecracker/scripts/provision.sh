@@ -47,8 +47,8 @@ done
 # exactly the requested size) or, for older installs, a fixed-size image that is
 # copied and grown.
 case "$TEMPLATE" in
-  default)      TREE="$BASE_DIR/rootfs.d";                MINFILE="$BASE_DIR/rootfs.min-mib" ;;
-  legacy-image) TREE="";                                  MINFILE="" ;;
+  default)      TREE="$BASE_DIR/rootfs.d";                     MINFILE="$BASE_DIR/rootfs.min-mib" ;;
+  legacy-image) TREE="";                                       MINFILE="" ;;
   *)            TREE="$BASE_DIR/templates/$TEMPLATE/rootfs.d"; MINFILE="$BASE_DIR/templates/$TEMPLATE/min-mib" ;;
 esac
 if [ -n "$TREE" ] && [ -d "$TREE" ]; then

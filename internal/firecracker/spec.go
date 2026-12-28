@@ -1,4 +1,4 @@
-// Package firecracker provisions and destroys microVMs on a remote host.
+// Package firecracker provisions and manages microVMs on a remote host.
 package firecracker
 
 import (

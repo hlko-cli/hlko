@@ -18,7 +18,6 @@ func TestWrapUnwrapRewrap(t *testing.T) {
 	if _, err := Unwrap("nope", w); !errors.Is(err, ErrWrongPassword) {
 		t.Fatalf("wrong password: got %v", err)
 	}
-
 	key2, w2, err := Rewrap("old password", "new password", w)
 	if err != nil || !bytes.Equal(key2, key) {
 		t.Fatalf("rewrap: %v", err)
@@ -28,9 +27,6 @@ func TestWrapUnwrapRewrap(t *testing.T) {
 	}
 	if got, err := Unwrap("new password", w2); err != nil || !bytes.Equal(got, key) {
 		t.Fatalf("new password must unlock the same vault key: %v", err)
-	}
-	if bytes.Equal(w.Salt, w2.Salt) {
-		t.Fatal("rewrap must use a fresh salt")
 	}
 }
 

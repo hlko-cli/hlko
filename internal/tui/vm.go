@@ -3,8 +3,8 @@ package tui
 import (
 	"golang.org/x/crypto/ssh"
 
-	"github.com/saumyadip/fc-launcher/internal/firecracker"
-	"github.com/saumyadip/fc-launcher/internal/keygen"
+	"github.com/saumyadip/hlko/internal/firecracker"
+	"github.com/saumyadip/hlko/internal/keygen"
 )
 
 type vmState int

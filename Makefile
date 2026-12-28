@@ -3,10 +3,16 @@ PKG     := ./cmd/hlko
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build run test vet fmt tidy clean dist
+.PHONY: all deps build run test vet fmt clean dist
 
 all: fmt vet test build
 
+# Adds the dependency that is not pinned in go.mod (pure-Go SQLite) and writes go.sum.
+deps:
+	go get modernc.org/sqlite@latest
+	go mod tidy
+
+# One static binary: bin/hlko
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) $(PKG)
 
@@ -21,9 +27,6 @@ vet:
 
 fmt:
 	gofmt -s -w .
-
-tidy:
-	go mod tidy
 
 dist:
 	GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BINARY)-linux-amd64  $(PKG)

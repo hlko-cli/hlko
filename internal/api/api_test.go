@@ -29,30 +29,28 @@ func TestNormalizeURL(t *testing.T) {
 	}
 }
 
-func TestLoginRegisterAndTOTP(t *testing.T) {
+func TestLoginRequiresSecondFactor(t *testing.T) {
 	var mu sync.Mutex
 	var hits []string
+	var origins []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		mu.Lock()
 		hits = append(hits, r.URL.Path)
+		origins = append(origins, r.Header.Get("Origin"))
 		mu.Unlock()
 		switch r.URL.Path {
-		case pathUsernameAvailable:
-			_, _ = w.Write([]byte(`{"available":` + map[bool]string{true: "true", false: "false"}[in["username"] != "taken"] + `}`))
 		case pathSignInUsername:
-			if in["username"] == "unfinished" { // session without a second factor
+			if in["username"] == "nofactor" { // a server that signs in without a second factor
 				_, _ = w.Write([]byte(`{"user":{}}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"twoFactorRedirect":true}`))
-		case pathTwoFactorEnable:
-			_, _ = w.Write([]byte(`{"totpURI":"otpauth://totp/fc-launcher:u?secret=JBSWY3DPEHPK3PXP&issuer=fc-launcher","backupCodes":["aaaaa-bbbbb"]}`))
-		case pathSignUp:
-			if in["email"] != "newuser@users.fc-launcher.invalid" || in["username"] != "NewUser" {
-				http.Error(w, `{"message":"bad sign-up body"}`, http.StatusBadRequest)
+			if in["password"] != "pw" {
+				http.Error(w, `{"message":"Invalid username or password"}`, http.StatusUnauthorized)
+				return
 			}
+			_, _ = w.Write([]byte(`{"twoFactorRedirect":true}`))
 		case pathSignOut, pathTwoFactorVerify, pathTwoFactorBackup:
 		default:
 			http.Error(w, `{"message":"nope"}`, http.StatusBadRequest)
@@ -65,18 +63,15 @@ func TestLoginRegisterAndTOTP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if setup, err := c.LoginPassword(ctx, "alice", "pw"); err != nil || setup != nil {
-		t.Fatalf("normal login must just ask for a code: %v %v", setup, err)
+	if err := c.LoginPassword(ctx, "alice", "pw"); err != nil {
+		t.Fatalf("normal login: %v", err)
 	}
-	setup, err := c.LoginPassword(ctx, "unfinished", "pw")
-	if err != nil || setup == nil || setup.Secret != "JBSWY3DPEHPK3PXP" || len(setup.BackupCodes) != 1 {
-		t.Fatalf("unfinished account must start authenticator setup: %+v %v", setup, err)
+	if err := c.LoginPassword(ctx, "nofactor", "pw"); err == nil {
+		t.Fatal("a server that skips the authenticator code must be refused")
 	}
-	if _, err := c.Register(ctx, "taken", "pw"); err == nil {
-		t.Fatal("a taken username must be rejected")
-	}
-	if setup, err := c.Register(ctx, "NewUser", "pw"); err != nil || setup == nil {
-		t.Fatalf("register: %+v %v", setup, err)
+	err = c.LoginPassword(ctx, "alice", "wrong")
+	if ae, ok := err.(*Error); !ok || ae.Status != 401 || ae.Message != "Invalid username or password" {
+		t.Fatalf("error mapping: %v", err)
 	}
 
 	mu.Lock()
@@ -89,16 +84,9 @@ func TestLoginRegisterAndTOTP(t *testing.T) {
 	if len(hits) != 2 || hits[0] != pathTwoFactorVerify || hits[1] != pathTwoFactorBackup {
 		t.Fatalf("code routing: %v", hits)
 	}
-}
-
-func TestErrorMapping(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"message":"nope"}`, http.StatusBadRequest)
-	}))
-	defer srv.Close()
-	c, _ := New(srv.URL)
-	err := c.VerifyTOTP(context.Background(), "000000")
-	if ae, ok := err.(*Error); !ok || ae.Status != 400 || ae.Message != "nope" {
-		t.Fatalf("error mapping: %v", err)
+	for _, o := range origins {
+		if o != srv.URL {
+			t.Fatalf("Origin header = %q, want %q", o, srv.URL)
+		}
 	}
 }

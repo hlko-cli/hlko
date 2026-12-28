@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
 type memStore struct{ m map[string]Record }
@@ -39,8 +39,6 @@ func TestServiceEncryptsAndKeepsSecretOnEdit(t *testing.T) {
 	if err != nil || got.Secret != "hunter2" {
 		t.Fatalf("open: %v %q", err, got.Secret)
 	}
-
-	// Edit without a new secret keeps the old ciphertext.
 	rec.Name = "web-2"
 	rec2, err := svc.Save(ctx, Server{Record: rec})
 	if err != nil {

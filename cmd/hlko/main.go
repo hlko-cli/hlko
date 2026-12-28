@@ -1,6 +1,9 @@
 // Command hlko (HLKO: Hybrid LLM & Kernel Orchestrator) is a terminal
-// application for managing SSH servers and Firecracker microVMs on them. Saved servers live in a local encrypted vault
-// (Local Mode) or on an account server; credentials are encrypted client-side.
+// application for managing SSH servers and Firecracker microVMs on them. Saved
+// servers live in a local encrypted vault (Local Mode) or on an hlko-server;
+// credentials are encrypted client-side.
+//
+// Keys: esc goes back; ctrl+c is the only key that closes the application.
 package main
 
 import (
@@ -14,11 +17,11 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/saumyadip/fc-launcher/internal/config"
-	"github.com/saumyadip/fc-launcher/internal/installer"
-	"github.com/saumyadip/fc-launcher/internal/logging"
-	"github.com/saumyadip/fc-launcher/internal/storage"
-	"github.com/saumyadip/fc-launcher/internal/tui"
+	"github.com/saumyadip/hlko/internal/config"
+	"github.com/saumyadip/hlko/internal/installer"
+	"github.com/saumyadip/hlko/internal/logging"
+	"github.com/saumyadip/hlko/internal/storage"
+	"github.com/saumyadip/hlko/internal/tui"
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
@@ -38,7 +41,7 @@ func run() int {
 
 	var showVersion bool
 	flag.StringVar(&cfg.BaseDir, "base-dir", cfg.BaseDir, "directory on the SSH server holding vmlinux, OS templates and per-VM state")
-	flag.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "path to the firecracker binary on the host")
+	flag.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "path to the firecracker binary on the SSH server")
 	flag.DurationVar(&cfg.BootTimeout, "boot-timeout", cfg.BootTimeout, "how long to wait for the microVM's sshd")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Parse()
@@ -51,7 +54,6 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "invalid configuration:", err)
 		return 2
 	}
-
 	if err := config.MigrateLegacy(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "warning: could not move data from the old fc-launcher folder:", err)
 	}
@@ -71,7 +73,8 @@ func run() int {
 	}
 	defer db.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Ctrl+C reaches the TUI as a key press (raw mode); SIGTERM still stops the program cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	prog := tea.NewProgram(tui.New(ctx, cfg, log, db), tea.WithAltScreen(), tea.WithContext(ctx))
@@ -83,8 +86,8 @@ func run() int {
 	return 0
 }
 
-// runInstall implements `hlko install`: it installs Firecracker, the
-// guest kernel and the Ubuntu root filesystem on this machine. Needs root.
+// runInstall implements `hlko install`: it installs Firecracker, the guest
+// kernel and an Ubuntu OS template on this machine. Needs root.
 func runInstall(args []string) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	var o installer.Options
@@ -95,7 +98,7 @@ func runInstall(args []string) int {
 	fs.StringVar(&o.KernelSeries, "kernel-series", "", "guest kernel series, e.g. 6.1 (default: newest)")
 	fs.StringVar(&o.UbuntuRelease, "ubuntu-release", "", "Ubuntu codename, e.g. noble (default: latest LTS)")
 	fs.StringVar(&o.Components, "components", "firecracker,kernel,rootfs", "comma separated subset of: firecracker,kernel,rootfs")
-	fs.BoolVar(&o.Force, "force", false, "reinstall even if already present")
+	fs.BoolVar(&o.Force, "force", false, "reinstall, or add another OS template, even if already present")
 	fs.BoolVar(&verbose, "v", false, "debug logging")
 	if err := fs.Parse(args); err != nil {
 		return 2

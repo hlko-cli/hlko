@@ -30,6 +30,6 @@ func (s *shellCmd) Run() error {
 	if !ok {
 		out = os.Stdout
 	}
-	fmt.Fprintf(out, "Connected to %s. Type 'exit' (or Ctrl-D) to return to the launcher.\n", s.label)
+	fmt.Fprintf(out, "Connected to %s. Type 'exit' (or Ctrl-D) to return to HLKO.\n", s.label)
 	return s.run(s.ctx, in, out)
 }

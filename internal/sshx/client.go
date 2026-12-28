@@ -1,6 +1,6 @@
 // Package sshx wraps golang.org/x/crypto/ssh with the pieces this app needs:
-// password or key login with fingerprint-pinned host keys, remote command execution,
-// and a jump (direct-tcpip) hop to the microVM.
+// password or key login with fingerprint-pinned host keys, remote command
+// execution, and a jump (direct-tcpip) hop to the microVM.
 package sshx
 
 import (
@@ -42,7 +42,7 @@ func (e *HostKeyError) Error() string {
 	return fmt.Sprintf("host key of %s changed: expected %s, got %s (possible MITM)", e.Host, e.Known, e.Fingerprint)
 }
 
-// Client is an authenticated SSH connection to the Firecracker host.
+// Client is an authenticated SSH connection to a server.
 type Client struct {
 	conn *ssh.Client
 }
@@ -73,7 +73,7 @@ func (e *CommandError) Unwrap() error { return e.Err }
 
 // Dial connects and authenticates. The server's host key must match
 // c.Fingerprint; otherwise a *HostKeyError is returned so the caller can ask
-// the user whether to trust it.
+// the user whether to trust it. Cancelling ctx stops the wait immediately.
 func Dial(ctx context.Context, c Credentials, timeout time.Duration) (*Client, error) {
 	auth, err := authMethods(c)
 	if err != nil {
@@ -100,6 +100,7 @@ func Dial(ctx context.Context, c Credentials, timeout time.Duration) (*Client, e
 		return nil, fmt.Errorf("connect to %s: %w", addr, err)
 	}
 	_ = nc.SetDeadline(time.Now().Add(timeout)) // bound the handshake
+
 	// Run the handshake in the background so that cancelling ctx (the user
 	// pressing esc twice while connecting) stops the wait at once.
 	type handshake struct {
@@ -165,7 +166,11 @@ func (c *Client) Run(ctx context.Context, cmd string, stdin io.Reader) (string, 
 		return "", ctx.Err()
 	case err := <-done:
 		if err != nil {
-			return stdout.String(), &CommandError{Stderr: strings.TrimSpace(stderr.String()), Stdout: strings.TrimSpace(stdout.String()), Err: err}
+			return stdout.String(), &CommandError{
+				Stderr: strings.TrimSpace(stderr.String()),
+				Stdout: strings.TrimSpace(stdout.String()),
+				Err:    err,
+			}
 		}
 		return stdout.String(), nil
 	}

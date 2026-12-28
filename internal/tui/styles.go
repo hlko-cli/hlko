@@ -21,4 +21,9 @@ var (
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colorAccent).
 			Padding(1, 3)
+	styleFrame = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(colorAccent).
+			Padding(0, 1)
+	styleSel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(colorAccent)
 )

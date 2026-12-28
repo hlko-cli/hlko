@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/saumyadip/fc-launcher/internal/config"
+	"github.com/saumyadip/hlko/internal/config"
 )
 
 //go:embed scripts/provision.sh
@@ -85,7 +85,7 @@ type Status struct {
 	KVM         bool // /dev/kvm
 	Firecracker bool // the firecracker binary
 	Kernel      bool // vmlinux
-	Rootfs      bool // base root filesystem (tree or legacy image)
+	Rootfs      bool // an OS template (or an older single rootfs)
 }
 
 // Missing lists what is absent, in plain words.
@@ -106,7 +106,7 @@ func (s Status) Missing() []string {
 	return out
 }
 
-// Status checks the host for KVM, the firecracker binary, the kernel and the base rootfs.
+// Status checks the host for KVM, the firecracker binary, the kernel and an OS template.
 func (m *Manager) Status(ctx context.Context) (Status, error) {
 	base, bin := shQuote(m.cfg.BaseDir), shQuote(m.cfg.FirecrackerBin)
 	cmd := fmt.Sprintf(
@@ -203,7 +203,7 @@ func (m *Manager) Control(ctx context.Context, vm *VM, action string) error {
 	if !idPattern.MatchString(vm.ID) {
 		return fmt.Errorf("invalid VM id %q", vm.ID)
 	}
-	script := "/tmp/fc-launcher-control-" + vm.ID + ".sh"
+	script := "/tmp/hlko-control-" + vm.ID + ".sh"
 	defer m.removeTemp(script)
 	if err := m.remote.WriteFile(ctx, script, controlScript, 0o700); err != nil {
 		return fmt.Errorf("upload controller: %w", err)
@@ -220,7 +220,7 @@ func (m *Manager) Control(ctx context.Context, vm *VM, action string) error {
 }
 
 // Install installs Firecracker, the guest kernel and an Ubuntu template on the
-// host by uploading binary (this launcher, which has an `install` subcommand)
+// host by uploading binary (this program, which has an `install` subcommand)
 // and running it as root. The host must have the same CPU architecture.
 func (m *Manager) Install(ctx context.Context, binary []byte) error {
 	out, err := m.remote.Run(ctx, "uname -m", nil)
@@ -230,13 +230,13 @@ func (m *Manager) Install(ctx context.Context, binary []byte) error {
 	remoteArch := strings.TrimSpace(out)
 	want := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
 	if remoteArch != want {
-		return fmt.Errorf("the server is %s but this launcher is built for %s; run 'sudo hlko install' on the server instead", remoteArch, runtime.GOARCH)
+		return fmt.Errorf("the server is %s but this program is built for %s; run 'sudo hlko install' on the server instead", remoteArch, runtime.GOARCH)
 	}
 	id, err := NewVMID()
 	if err != nil {
 		return err
 	}
-	bin := "/tmp/fc-launcher-installer-" + id
+	bin := "/tmp/hlko-installer-" + id
 	defer m.removeTemp(bin)
 	if err := m.remote.WriteFile(ctx, bin, binary, 0o700); err != nil {
 		return fmt.Errorf("upload installer: %w", err)
@@ -260,15 +260,15 @@ func pathDir(p string) string {
 	return "/usr/local/bin"
 }
 
-// Provision creates and boots a microVM: copies and resizes the base rootfs,
-// installs authorizedKey for root, creates a tap device and /30 network, and
-// starts Firecracker. It returns once the VM process is running; the caller
-// should wait for sshd separately.
+// Provision creates and boots a microVM: builds (or copies and resizes) the
+// root disk at the requested size, installs authorizedKey for root, creates a
+// tap device and /30 network, and starts Firecracker. It returns once the VM
+// process is running; the caller should wait for sshd separately.
 func (m *Manager) Provision(ctx context.Context, id string, spec Spec, authorizedKey []byte) (*VM, error) {
 	if !idPattern.MatchString(id) {
 		return nil, fmt.Errorf("invalid VM id %q", id)
 	}
-	tmp := "/tmp/fc-launcher-" + id
+	tmp := "/tmp/hlko-" + id
 	script, keyFile := tmp+".sh", tmp+".pub"
 	defer m.removeTemp(script, keyFile)
 
@@ -293,7 +293,7 @@ func (m *Manager) Provision(ctx context.Context, id string, spec Spec, authorize
 	if err != nil {
 		return nil, err
 	}
-	m.log.Info("provisioning microVM", "id", id, "vcpus", spec.VCPUs, "mem_mib", spec.MemMiB, "disk_mib", spec.DiskMiB)
+	m.log.Info("provisioning microVM", "id", id, "vcpus", spec.VCPUs, "mem_mib", spec.MemMiB, "disk_mib", spec.DiskMiB, "template", tpl)
 	out, err := m.remote.Run(ctx, cmd, stdin)
 	if err != nil {
 		return nil, fmt.Errorf("provision microVM: %w", err)
@@ -311,7 +311,7 @@ func (m *Manager) Destroy(ctx context.Context, vm *VM) error {
 	if !idPattern.MatchString(vm.ID) {
 		return fmt.Errorf("invalid VM id %q", vm.ID)
 	}
-	script := "/tmp/fc-launcher-destroy-" + vm.ID + ".sh"
+	script := "/tmp/hlko-destroy-" + vm.ID + ".sh"
 	defer m.removeTemp(script)
 	if err := m.remote.WriteFile(ctx, script, destroyScript, 0o700); err != nil {
 		return fmt.Errorf("upload destroyer: %w", err)
@@ -343,7 +343,10 @@ func (m *Manager) elevate(ctx context.Context, argv string) (string, io.Reader, 
 	if root {
 		return argv, nil, nil
 	}
-	return "sudo -S -p '' " + argv, strings.NewReader(m.sudoPassword + "\n"), nil
+	m.mu.Lock()
+	pw := m.sudoPassword
+	m.mu.Unlock()
+	return "sudo -S -p '' " + argv, strings.NewReader(pw + "\n"), nil
 }
 
 func (m *Manager) root(ctx context.Context) (bool, error) {

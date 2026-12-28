@@ -11,12 +11,12 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/saumyadip/fc-launcher/internal/config"
-	"github.com/saumyadip/fc-launcher/internal/keygen"
-	"github.com/saumyadip/fc-launcher/internal/servers"
-	"github.com/saumyadip/fc-launcher/internal/sshx"
-	"github.com/saumyadip/fc-launcher/internal/storage"
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/config"
+	"github.com/saumyadip/hlko/internal/keygen"
+	"github.com/saumyadip/hlko/internal/servers"
+	"github.com/saumyadip/hlko/internal/sshx"
+	"github.com/saumyadip/hlko/internal/storage"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
 // Each command captures what it needs up front so the goroutine never touches
@@ -49,24 +49,13 @@ func (m *Model) deleteAccountServerCmd(url string) tea.Cmd {
 
 // ---- account authentication ----
 
-func (m *Model) registerCmd(username, password string) tea.Cmd {
-	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg {
-		setup, err := c.Register(ctx, username, password)
-		return registerDoneMsg{setup, err}
-	}
-}
-
 func (m *Model) loginPasswordCmd(username, password string) tea.Cmd {
 	ctx, c := m.ctx, m.acct.client
-	return func() tea.Msg {
-		setup, err := c.LoginPassword(ctx, username, password)
-		return loginPasswordDoneMsg{setup, err}
-	}
+	return func() tea.Msg { return loginPasswordDoneMsg{c.LoginPassword(ctx, username, password)} }
 }
 
-// loginFinishCmd completes login (or authenticator setup) with the code, then opens the vault
-// with the account password (creating it on first login) and loads the servers.
+// loginFinishCmd completes login with the authenticator code, then opens the
+// vault with the account password (creating it on first login) and loads the servers.
 func (m *Model) loginFinishCmd(code string) tea.Cmd {
 	ctx, c, password := m.ctx, m.acct.client, m.pending.password
 	return func() tea.Msg {
@@ -82,7 +71,7 @@ func (m *Model) loginFinishCmd(code string) tea.Cmd {
 			return fail(err)
 		}
 		var key []byte
-		if w == nil { // first login: create the vault and upload only its wrapped form
+		if w == nil { // first login (or after a password reset): create the vault, upload only its wrapped form
 			var nw vault.WrappedKey
 			if key, nw, err = vault.New(password); err != nil {
 				return fail(err)
@@ -100,7 +89,7 @@ func (m *Model) loginFinishCmd(code string) tea.Cmd {
 			vault.Zero(key)
 			return fail(err)
 		}
-		return unlockedMsg{key: key, svc: svc, records: records, online: true}
+		return unlockedMsg{key: key, svc: svc, records: records}
 	}
 }
 
@@ -113,7 +102,7 @@ func (m *Model) resumeCmd(s *accountSession) tea.Cmd {
 		if err != nil {
 			return unlockedMsg{stage: "vault", err: err}
 		}
-		return unlockedMsg{key: s.key, svc: svc, records: records, online: true, borrowedKey: true}
+		return unlockedMsg{key: s.key, svc: svc, records: records}
 	}
 }
 
@@ -220,14 +209,6 @@ func (m *Model) localUnlockCmd(password string, create bool) tea.Cmd {
 }
 
 // ---- saved SSH servers ----
-
-func (m *Model) recordsCmd(notice string) tea.Cmd {
-	ctx, svc := m.ctx, m.svc
-	return func() tea.Msg {
-		r, err := svc.List(ctx)
-		return recordsMsg{records: r, notice: notice, err: err}
-	}
-}
 
 func (m *Model) saveServerCmd(srv servers.Server) tea.Cmd {
 	ctx, svc := m.ctx, m.svc

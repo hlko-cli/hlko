@@ -3,12 +3,11 @@ package tui
 import (
 	"golang.org/x/crypto/ssh"
 
-	"github.com/saumyadip/fc-launcher/internal/api"
-	"github.com/saumyadip/fc-launcher/internal/firecracker"
-	"github.com/saumyadip/fc-launcher/internal/keygen"
-	"github.com/saumyadip/fc-launcher/internal/servers"
-	"github.com/saumyadip/fc-launcher/internal/sshx"
-	"github.com/saumyadip/fc-launcher/internal/storage"
+	"github.com/saumyadip/hlko/internal/firecracker"
+	"github.com/saumyadip/hlko/internal/keygen"
+	"github.com/saumyadip/hlko/internal/servers"
+	"github.com/saumyadip/hlko/internal/sshx"
+	"github.com/saumyadip/hlko/internal/storage"
 )
 
 // ---- accounts and storage ----
@@ -23,19 +22,8 @@ type accountServerSavedMsg struct {
 	notice string
 }
 
-// registerDoneMsg: the account exists and authenticator setup has started.
-type registerDoneMsg struct {
-	setup *api.TOTPSetup
-	err   error
-}
-
-// loginPasswordDoneMsg: password accepted. setup is nil when the server now
-// wants an authenticator code; non-nil when the account has no authenticator
-// yet and setup started.
-type loginPasswordDoneMsg struct {
-	setup *api.TOTPSetup
-	err   error
-}
+// loginPasswordDoneMsg: username and password were accepted; the server now wants the authenticator code.
+type loginPasswordDoneMsg struct{ err error }
 
 // localResetMsg: the forgotten-master-password reset finished.
 type localResetMsg struct{ err error }
@@ -45,16 +33,14 @@ type localVaultMsg struct {
 	err    error
 }
 
-// unlockedMsg reports that the vault is open (after OTP + vault for an
-// account, or master password for local mode) and carries the saved servers.
+// unlockedMsg reports that the vault is open (after the code and vault for an
+// account, or the master password for local mode) and carries the saved servers.
 type unlockedMsg struct {
-	key         []byte
-	svc         *servers.Service
-	records     []servers.Record
-	online      bool
-	stage       string // "otp" or "vault": where to return on error
-	err         error
-	borrowedKey bool // key is owned by a retained account session; do not zero it
+	key     []byte
+	svc     *servers.Service
+	records []servers.Record
+	stage   string // "otp" or "vault": where to return on error
+	err     error
 }
 
 type recordsMsg struct {

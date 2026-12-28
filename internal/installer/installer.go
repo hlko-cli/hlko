@@ -2,12 +2,12 @@
 //
 //	/usr/local/bin/firecracker, /usr/local/bin/jailer   (official release, checksum verified)
 //	/var/lib/fc-launcher/vmlinux                        (Firecracker CI guest kernel)
-//	/var/lib/fc-launcher/rootfs.d/                      (latest Ubuntu LTS tree, from the official cloud-image rootfs tarball)
-//	/var/lib/fc-launcher/rootfs.min-mib                 (smallest disk the tree fits on)
-//	/var/lib/fc-launcher/vms/                           (empty; populated by the launcher)
+//	/var/lib/fc-launcher/templates/<name>/rootfs.d/     (latest Ubuntu LTS tree, from the official cloud-image rootfs tarball)
+//	/var/lib/fc-launcher/templates/<name>/min-mib       (smallest disk that template fits on)
+//	/var/lib/fc-launcher/vms/                           (empty; populated by hlko)
 //
-// The root filesystem is kept as a directory tree, not a fixed-size image: the
-// launcher builds each microVM's ext4 disk at exactly the size the user asks for.
+// The root filesystem is kept as a directory tree, not a fixed-size image: hlko
+// builds each microVM's ext4 disk at exactly the size the user asks for.
 //
 // It is idempotent, takes a lock, verifies every download, and replaces files atomically.
 // Requires Go 1.25+ (uses os.Root to keep rootfs customisation inside the image tree).
@@ -44,16 +44,16 @@ import (
 )
 
 const (
-	kernelName     = "vmlinux"
-	rootfsName     = "rootfs.ext4" // legacy fixed-size image, removed on install
+	kernelName = "vmlinux"
+	rootfsName = "rootfs.ext4" // legacy fixed-size image; no longer created
 	rootfsTreeName = "rootfs.d"
 	rootfsMinName  = "min-mib"
-	vmsDirName     = "vms"
-	manifest       = ".installed.json"
+	vmsDirName = "vms"
+	manifest   = ".installed.json"
 	// Path-style URL: the bucket name contains dots, so the virtual-hosted form
 	// (spec.ccfc.min.s3.amazonaws.com) fails TLS verification.
-	ciBucket  = "https://s3.amazonaws.com/spec.ccfc.min/"
-	fcRepoURL = "https://github.com/firecracker-microvm/firecracker/releases"
+	ciBucket = "https://s3.amazonaws.com/spec.ccfc.min/"
+	fcRepoURL  = "https://github.com/firecracker-microvm/firecracker/releases"
 )
 
 type config struct {
@@ -661,7 +661,7 @@ func installRootfs(ctx context.Context, cfg *config, a arch, work string) (*comp
 		}
 	}
 	// Smallest disk the tree fits on. Prove it with a trial build at that size, growing
-	// the estimate if mkfs reports it is too small, so the launcher can trust the number.
+	// the estimate if mkfs reports it is too small, so hlko can trust the number.
 	minMiB := int(used*115/100>>20) + 96
 	if minMiB < 512 {
 		minMiB = 512
@@ -1001,7 +1001,7 @@ func hasTemplates(dir string) bool {
 
 var invalidLabelChars = regexp.MustCompile(`[^a-z0-9._-]+`)
 
-// sanitizeLabel makes a template name safe for paths and for the launcher.
+// sanitizeLabel makes a template name safe for paths and for hlko.
 func sanitizeLabel(s string) string {
 	s = strings.Trim(invalidLabelChars.ReplaceAllString(strings.ToLower(s), "-"), "-._")
 	if len(s) > 60 {

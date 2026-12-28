@@ -11,10 +11,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/saumyadip/fc-launcher/internal/vault"
+	"github.com/saumyadip/hlko/internal/vault"
 )
 
-// AuthMethod is how the launcher authenticates to a saved server.
+// AuthMethod is how HLKO authenticates to a saved server.
 type AuthMethod string
 
 const (
@@ -23,7 +23,8 @@ const (
 )
 
 // Record is a saved SSH server as stored. SecretEnc is the password or the
-// private key (PEM), encrypted with the vault key.
+// private key (PEM), encrypted with the vault key. The JSON names are the
+// account server's wire format.
 type Record struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
